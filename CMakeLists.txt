@@ -35,3 +35,8 @@ add_subdirectory(test/test-input)
 add_subdirectory(frontend)
 
 message_configuration()
+
+option(ENABLE_PACING_UPDATE "Experimental portable update channel for the Windows pacing fork" OFF)
+if(OS_WINDOWS AND ENABLE_FRONTEND AND ENABLE_PACING_UPDATE)
+  add_subdirectory(plugins/pacing-update)
+endif()

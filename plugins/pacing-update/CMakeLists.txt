@@ -1,0 +1,5 @@
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+add_library(pacing-update MODULE pacing-update.cpp)
+target_link_libraries(pacing-update PRIVATE OBS::libobs OBS::frontend-api Qt6::Widgets)
+set_target_properties(pacing-update PROPERTIES PREFIX "" FOLDER "plugins")
+target_compile_options(pacing-update PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")

@@ -23,6 +23,18 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror test/win/preview-pacing.cpp -o preview-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./preview-test.exe
+      - name: Compile the portable update helper
+        shell: pwsh
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $flags = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/reference:System.Web.Extensions.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Windows.Forms.dll')
+          New-Item -ItemType Directory -Force 'bundle/plugins/pacing-update/data' | Out-Null
+          & $csc @flags /target:winexe /out:bundle/PacingUpdate.exe plugins/pacing-update/Updater.cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $csc @flags /target:exe /define:SELFTEST /out:test-update.exe plugins/pacing-update/Updater.cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [IO.File]::WriteAllText((Join-Path $PWD 'bundle/plugins/pacing-update/data/build.txt'),$env:GITHUB_RUN_NUMBER,[Text.Encoding]::ASCII)
+          Set-Content -Encoding ascii -Path bundle/disable_updater.txt -Value 'Pacing experimental channel'
       - name: Install MSVC 14.44 ATL
         shell: pwsh
         run: |
@@ -48,11 +60,11 @@ jobs:
         shell: pwsh
         run: |
           # Local only. This fork has no upstream tags for CMake's nested x86 build.
-          git tag 33.0.3-pacing-r2 HEAD
+          git tag 33.0.3-pacing-r3 HEAD
           # Use a documented relative +1 for this fork; keep OBS's elevated scheduling path.
-          cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DGPU_PRIORITY_VAL=1
+          cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DGPU_PRIORITY_VAL=1 -DENABLE_PACING_UPDATE=ON
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build_x64 --config RelWithDebInfo --target libobs-d3d11 win-capture --parallel
+          cmake --build build_x64 --config RelWithDebInfo --target libobs-d3d11 win-capture pacing-update --parallel
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $renderer = Get-ChildItem build_x64 -Recurse -File -Filter libobs-d3d11.dll | Select-Object -First 1
           if (!$renderer) { throw "Missing D3D11 renderer" }
@@ -70,8 +82,26 @@ jobs:
             }
           }
           Copy-Item plugins/win-capture/data/locale/en-US.ini,plugins/win-capture/data/locale/ja-JP.ini "$dir/data/locale/"
+          $module = Get-ChildItem build_x64 -Recurse -File -Filter pacing-update.dll | Select-Object -First 1
+          if (!$module) { throw "Missing update plugin" }
+          Copy-Item $module.FullName 'bundle/plugins/pacing-update/'
+      - name: Test patch and build the one-time installer
+        shell: pwsh
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $flags = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/reference:System.Web.Extensions.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Windows.Forms.dll')
+          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle).Path,(Join-Path $PWD 'Pacing.zip'))
+          ./test-update.exe Pacing.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $csc @flags /target:winexe '/resource:Pacing.zip,Pacing.zip' /out:Install-Pacing-R3.exe plugins/pacing-update/Updater.cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: OBS-Pacing-R2-windows-x64
+          name: Pacing-33.0.3-x64
           path: bundle/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Pacing-R3-Setup-x64
+          path: Install-Pacing-R3.exe
           if-no-files-found: error
