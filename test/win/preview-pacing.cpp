@@ -1,6 +1,6 @@
 #include "../../libobs-d3d11/preview-pacing.hpp"
-#include <cassert>
-#include <cstdio>
+#include <assert.h>
+#include <stdio.h>
 
 int main()
 {

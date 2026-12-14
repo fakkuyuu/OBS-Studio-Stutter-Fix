@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdint>
+#include <stdint.h>
 
 // Allow at most one short wait per OBS tick, shared by all windows.
 // Reserve at least 3 ms for drawing and avoid waiting on very fast outputs.
