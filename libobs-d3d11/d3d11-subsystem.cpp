@@ -30,6 +30,10 @@
 #include <shellscalingapi.h>
 #include <d3dkmthk.h>
 
+// Read OBS's existing video clock on its graphics thread only.
+extern "C" uint64_t obs_get_video_frame_time(void);
+extern "C" uint64_t obs_get_frame_interval_ns(void);
+
 struct UnsupportedHWError : HRError {
 	inline UnsupportedHWError(const char *str, HRESULT hr) : HRError(str, hr) {}
 };
@@ -189,6 +193,8 @@ void gs_swap_chain::Resize(uint32_t cx, uint32_t cy, gs_color_format format)
 	}
 
 	const DXGI_FORMAT dxgi_format = ConvertGSTextureFormatView(format);
+	pacing = {};
+	have_stats = false;
 	hr = swap->ResizeBuffers(swapDesc.BufferCount, cx, cy, dxgi_format, swapDesc.Flags);
 	if (FAILED(hr)) {
 		throw HRError("Failed to resize swap buffers", hr);
@@ -228,6 +234,26 @@ void gs_swap_chain::Init()
 	zs.format = initData.zsformat;
 	zs.dxgiFormat = ConvertGSZStencilFormat(initData.zsformat);
 	InitZStencilBuffer(initData.cx, initData.cy);
+
+	// The per-window waitable swap chain normally allows only one queued
+	// frame. Leave a spare back buffer for small variations in refresh phase.
+	pacing = {};
+	have_stats = false;
+	if (swapDesc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+		ComQIPtr<IDXGISwapChain2> swap2 = swap;
+		if (!swap2)
+			throw HRError("Missing IDXGISwapChain2", E_NOINTERFACE);
+		hWaitable = swap2->GetFrameLatencyWaitableObject();
+		if (!hWaitable)
+			throw HRError("Failed to get swap chain wait handle", E_FAIL);
+		const HRESULT hr = swap2->SetMaximumFrameLatency(2);
+		UINT latency = 0;
+		swap2->GetMaximumFrameLatency(&latency);
+		blog(LOG_INFO, "Preview pacing R2: active hwnd=%p buffers=%u latency=%u set_hr=0x%08lX",
+		     (void *)hwnd, swapDesc.BufferCount, latency, (unsigned long)hr);
+	} else {
+		blog(LOG_INFO, "Preview pacing R2: legacy swap chain hwnd=%p (diagnostics only)", (void *)hwnd);
+	}
 }
 
 gs_swap_chain::gs_swap_chain(gs_device *device, const gs_init_data *data)
@@ -241,7 +267,7 @@ gs_swap_chain::gs_swap_chain(gs_device *device, const gs_init_data *data)
 
 	ComQIPtr<IDXGIFactory5> factory5 = device->factory;
 	if (factory5) {
-		initData.num_backbuffers = std::max(data->num_backbuffers, (uint32_t)2);
+		initData.num_backbuffers = std::max(data->num_backbuffers, (uint32_t)3);
 
 		effect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -255,14 +281,6 @@ gs_swap_chain::gs_swap_chain(gs_device *device, const gs_init_data *data)
 
 	/* Ignore Alt+Enter */
 	device->factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-	if (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-		ComPtr<IDXGISwapChain2> swap2 = ComQIPtr<IDXGISwapChain2>(swap);
-		hWaitable = swap2->GetFrameLatencyWaitableObject();
-		if (hWaitable == NULL) {
-			throw HRError("Failed to GetFrameLatencyWaitableObject", hr);
-		}
-	}
 
 	Init();
 }
@@ -2390,18 +2408,67 @@ void device_clear(gs_device_t *device, uint32_t clear_flags, const struct vec4 *
 	}
 }
 
+void gs_swap_chain::ReportPacing(uint64_t now)
+{
+	const auto &w = pacing.window;
+	// Optional compositor counters. A disjoint sample cannot be compared.
+	DXGI_FRAME_STATISTICS stats = {};
+	const bool valid = SUCCEEDED(swap->GetFrameStatistics(&stats)) && stats.SyncQPCTime.QuadPart != 0;
+	const bool delta = valid && have_stats && stats.PresentCount >= previous_stats.PresentCount &&
+			   stats.PresentRefreshCount >= previous_stats.PresentRefreshCount;
+	blog(LOG_INFO,
+	     "Preview pacing R2: hwnd=%p %ux%u checks=%u busy=%u recovered=%u skipped=%u presented=%u "
+	     "failed=%u gaps=%u tick_gaps=%u max_gap_ms=%.2f max_present_ms=%.2f max_wait_ms=%.2f "
+	     "dxgi_valid=%d dxgi_presents=%u dxgi_refreshes=%u",
+	     (void *)hwnd, initData.cx, initData.cy, w.checks, w.not_ready, w.recovered, w.skipped, w.presented,
+	     w.failed, w.long_gaps, w.tick_gaps, w.max_gap / 1e6, w.max_present / 1e6, w.max_wait / 1e6,
+	     (int)delta, delta ? stats.PresentCount - previous_stats.PresentCount : 0,
+	     delta ? stats.PresentRefreshCount - previous_stats.PresentRefreshCount : 0);
+	previous_stats = stats;
+	have_stats = valid;
+	pacing.window = {};
+	pacing.last_log = now;
+}
+
 bool device_is_present_ready(gs_device_t *device)
 {
-	gs_swap_chain *const curSwapChain = device->curSwapChain;
-	bool ready = curSwapChain != nullptr;
-	if (ready) {
-		const HANDLE hWaitable = curSwapChain->hWaitable;
-		ready = (hWaitable == NULL) || WaitForSingleObject(hWaitable, 0) == WAIT_OBJECT_0;
-	} else {
+	gs_swap_chain *const chain = device->curSwapChain;
+	if (!chain) {
 		blog(LOG_WARNING, "device_is_present_ready (D3D11): No active swap");
+		return false;
 	}
+	const uint64_t tick = obs_get_video_frame_time();
+	const uint64_t interval = obs_get_frame_interval_ns();
+	const uint64_t now = os_gettime_ns();
+	if (chain->pacing.check(now, tick, interval))
+		chain->ReportPacing(now);
+	else if (!chain->pacing.last_present)
+		chain->have_stats = false;
 
-	return ready;
+	auto &w = chain->pacing.window;
+	++w.checks;
+	const HANDLE handle = chain->hWaitable;
+	if (!handle)
+		return true;
+	DWORD result = WaitForSingleObject(handle, 0);
+	if (result == WAIT_OBJECT_0)
+		return true;
+
+	++w.not_ready;
+	const uint64_t before = os_gettime_ns();
+	if (result == WAIT_TIMEOUT && IsWindowVisible(chain->hwnd) &&
+	    device->preview_budget.take(tick, before, interval)) {
+		result = WaitForSingleObject(handle, 1);
+		const uint64_t elapsed = os_gettime_ns() - before;
+		if (elapsed > w.max_wait)
+			w.max_wait = elapsed;
+		if (result == WAIT_OBJECT_0) {
+			++w.recovered;
+			return true;
+		}
+	}
+	++w.skipped;
+	return false;
 }
 
 void device_present(gs_device_t *device)
@@ -2412,7 +2479,9 @@ void device_present(gs_device_t *device)
 		device->curFramebufferInvalidate = true;
 
 		const UINT interval = curSwapChain->hWaitable ? 1 : 0;
+		const uint64_t before = os_gettime_ns();
 		const HRESULT hr = curSwapChain->swap->Present(interval, 0);
+		curSwapChain->pacing.present(before, os_gettime_ns(), hr == S_OK);
 		if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
 			device->RebuildDevice();
 		}

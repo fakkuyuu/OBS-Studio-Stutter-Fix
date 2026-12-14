@@ -18,6 +18,7 @@
 #pragma once
 
 #include <util/windows/win-version.h>
+#include "preview-pacing.hpp"
 
 #include <vector>
 #include <string>
@@ -816,6 +817,10 @@ struct gs_swap_chain : gs_obj {
 	gs_zstencil_buffer zs;
 	ComPtr<IDXGISwapChain> swap;
 	HANDLE hWaitable = NULL;
+	preview_pacing pacing;
+	DXGI_FRAME_STATISTICS previous_stats = {};
+	bool have_stats = false;
+	void ReportPacing(uint64_t now);
 
 	void InitTarget(uint32_t cx, uint32_t cy);
 	void InitZStencilBuffer(uint32_t cx, uint32_t cy);
@@ -986,6 +991,7 @@ struct gs_device {
 	gs_vertex_shader *curVertexShader = nullptr;
 	gs_pixel_shader *curPixelShader = nullptr;
 	gs_swap_chain *curSwapChain = nullptr;
+	preview_wait_budget preview_budget;
 
 	gs_vertex_buffer *lastVertexBuffer = nullptr;
 	gs_vertex_shader *lastVertexShader = nullptr;

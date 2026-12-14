@@ -19,6 +19,10 @@ jobs:
           clang -std=c17 -Wall -Wextra -Werror test/win/capture-pacing.c -o pacing-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./pacing-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang++ -std=c++17 -Wall -Wextra -Werror test/win/preview-pacing.cpp -o preview-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./preview-test.exe
       - name: Install MSVC 14.44 ATL
         shell: pwsh
         run: |
@@ -44,11 +48,16 @@ jobs:
         shell: pwsh
         run: |
           # Local only. This fork has no upstream tags for CMake's nested x86 build.
-          git tag 33.0.3-pacing-r1 HEAD
-          cmake --preset windows-x64 -DENABLE_BROWSER=OFF
+          git tag 33.0.3-pacing-r2 HEAD
+          # Use a documented relative +1 for this fork; keep OBS's elevated scheduling path.
+          cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DGPU_PRIORITY_VAL=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build_x64 --config RelWithDebInfo --target win-capture --parallel
+          cmake --build build_x64 --config RelWithDebInfo --target libobs-d3d11 win-capture --parallel
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $renderer = Get-ChildItem build_x64 -Recurse -File -Filter libobs-d3d11.dll | Select-Object -First 1
+          if (!$renderer) { throw "Missing D3D11 renderer" }
+          New-Item -ItemType Directory -Force "bundle/bin/64bit" | Out-Null
+          Copy-Item $renderer.FullName "bundle/bin/64bit/"
           $dir = "bundle/core/win-capture"
           New-Item -ItemType Directory -Force "$dir/data/locale" | Out-Null
           foreach ($name in "win-capture.dll", "graphics-hook64.dll", "graphics-hook32.dll") {
@@ -63,6 +72,6 @@ jobs:
           Copy-Item plugins/win-capture/data/locale/en-US.ini,plugins/win-capture/data/locale/ja-JP.ini "$dir/data/locale/"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: OBS-Pacing-R1-windows-x64
+          name: OBS-Pacing-R2-windows-x64
           path: bundle/
           if-no-files-found: error
