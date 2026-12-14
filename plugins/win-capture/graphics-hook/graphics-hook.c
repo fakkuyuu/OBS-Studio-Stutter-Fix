@@ -542,12 +542,25 @@ static inline bool init_shared_info(size_t size, HWND window)
 bool capture_init_shtex(struct shtex_data **data, HWND window, uint32_t cx, uint32_t cy, uint32_t format, bool flip,
 			uintptr_t handle)
 {
-	if (!init_shared_info(sizeof(struct shtex_data), window)) {
+	return capture_init_paced(data, window, cx, cy, format, flip, handle, NULL);
+}
+
+bool capture_init_paced(struct shtex_data **data, HWND window, uint32_t cx, uint32_t cy, uint32_t format, bool flip,
+			uintptr_t handle, const uint32_t *extra)
+{
+	const uint32_t size = extra ? sizeof(struct paced_shtex) : sizeof(struct shtex_data);
+	if (!init_shared_info(size, window)) {
 		hlog("capture_init_shtex: Failed to initialize memory");
 		return false;
 	}
 
 	*data = shmem_info;
+	if (extra) {
+		struct paced_shtex *ring = shmem_info;
+		memset(ring, 0, sizeof(*ring));
+		ring->magic = PACING_MAGIC;
+		memcpy(ring->handles, extra, sizeof(ring->handles));
+	}
 	(*data)->tex_handle = (uint32_t)handle;
 
 	global_hook_info->hook_ver_major = HOOK_VER_MAJOR;
@@ -557,7 +570,7 @@ bool capture_init_shtex(struct shtex_data **data, HWND window, uint32_t cx, uint
 	global_hook_info->format = format;
 	global_hook_info->flip = flip;
 	global_hook_info->map_id = shmem_id_counter;
-	global_hook_info->map_size = sizeof(struct shtex_data);
+	global_hook_info->map_size = size;
 	global_hook_info->cx = cx;
 	global_hook_info->cy = cy;
 	global_hook_info->UNUSED_base_cx = cx;

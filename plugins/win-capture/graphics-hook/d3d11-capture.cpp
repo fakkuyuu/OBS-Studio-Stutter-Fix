@@ -2,6 +2,7 @@
 #include <dxgi.h>
 
 #include "dxgi-helpers.hpp"
+#include "paced-textures.hpp"
 #include "graphics-hook.h"
 
 struct d3d11_data {
@@ -34,9 +35,11 @@ struct d3d11_data {
 };
 
 static struct d3d11_data data = {};
+static paced_textures pacing = {};
 
 void d3d11_free(void)
 {
+	pacing.release();
 	capture_free();
 
 	if (data.using_shtex) {
@@ -204,8 +207,7 @@ static bool d3d11_shtex_init(HWND window)
 		hlog("d3d11_shtex_init: failed to create texture");
 		return false;
 	}
-	if (!capture_init_shtex(&data.shtex_info, window, data.cx, data.cy, data.format, false,
-				(uintptr_t)data.handle)) {
+	if (!pacing.init(&data.shtex_info, window, data.device, data.texture, data.handle, data.format)) {
 		return false;
 	}
 
@@ -251,7 +253,15 @@ static inline void d3d11_copy_texture(ID3D11Resource *dst, ID3D11Resource *src)
 static inline void d3d11_shtex_capture(ID3D11Resource *backbuffer)
 {
 	if (data.texture) {
-		d3d11_copy_texture(data.texture, backbuffer);
+		bool buffered;
+		ID3D11Texture2D *target = pacing.begin(data.texture, buffered);
+		if (!target)
+			return;
+		d3d11_copy_texture(target, backbuffer);
+		if (buffered) {
+			data.context->Flush();
+			pacing.publish();
+		}
 	}
 }
 

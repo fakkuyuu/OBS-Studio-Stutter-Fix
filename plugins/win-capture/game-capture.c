@@ -36,6 +36,7 @@
 #define SETTING_CURSOR               "capture_cursor"
 #define SETTING_TRANSPARENCY         "allow_transparency"
 #define SETTING_PREMULTIPLIED_ALPHA  "premultiplied_alpha"
+#define SETTING_FRAME_PACING         "frame_pacing"
 #define SETTING_LIMIT_FRAMERATE      "limit_framerate"
 #define SETTING_CAPTURE_OVERLAYS     "capture_overlays"
 #define SETTING_ANTI_CHEAT_HOOK      "anti_cheat_hook"
@@ -106,6 +107,7 @@ struct game_capture_config {
 	bool force_shmem;
 	bool allow_transparency;
 	bool premultiplied_alpha;
+	bool frame_pacing;
 	bool limit_framerate;
 	bool capture_overlays;
 	bool anticheat_hook;
@@ -158,6 +160,9 @@ struct game_capture {
 	struct game_capture_config config;
 
 	ipc_pipe_server_t pipe;
+	gs_texture_t *paced_inputs[PACING_SLOTS];
+	struct pacing_cursor pacing;
+	uint32_t map_bytes;
 	gs_texture_t *texture;
 	gs_texture_t *extra_texture;
 	gs_texrender_t *extra_texrender;
@@ -309,6 +314,25 @@ static inline float hook_rate_to_float(enum hook_rate rate)
 	}
 }
 
+static void log_pacing(struct game_capture *gc)
+{
+	const struct pacing_cursor *p = &gc->pacing;
+	if (p->ticks)
+		info("Frame pacing R1: ticks=%u latest-only(repeat=%u skip=%u) buffered(repeat=%u skip=%u)",
+		     p->ticks, p->latest_repeats, p->latest_skips, p->repeats, p->skips);
+}
+
+static void release_pacing(struct game_capture *gc)
+{
+	log_pacing(gc);
+	memset(&gc->pacing, 0, sizeof(gc->pacing));
+	for (size_t i = 0; i < PACING_SLOTS; ++i) {
+		gs_texture_destroy(gc->paced_inputs[i]);
+		gc->paced_inputs[i] = NULL;
+	}
+	gc->copy_texture = NULL;
+}
+
 static void stop_capture(struct game_capture *gc)
 {
 	ipc_pipe_server_free(&gc->pipe);
@@ -343,6 +367,7 @@ static void stop_capture(struct game_capture *gc)
 	close_handle(&gc->texture_mutexes[1]);
 
 	obs_enter_graphics();
+	release_pacing(gc);
 	gs_texrender_destroy(gc->extra_texrender);
 	gc->extra_texrender = NULL;
 	gs_texture_destroy(gc->extra_texture);
@@ -440,6 +465,7 @@ static inline void get_config(struct game_capture_config *cfg, obs_data_t *setti
 	cfg->cursor = obs_data_get_bool(settings, SETTING_CURSOR);
 	cfg->allow_transparency = obs_data_get_bool(settings, SETTING_TRANSPARENCY);
 	cfg->premultiplied_alpha = obs_data_get_bool(settings, SETTING_PREMULTIPLIED_ALPHA);
+	cfg->frame_pacing = obs_data_get_bool(settings, SETTING_FRAME_PACING);
 	cfg->limit_framerate = obs_data_get_bool(settings, SETTING_LIMIT_FRAMERATE);
 	cfg->capture_overlays = obs_data_get_bool(settings, SETTING_CAPTURE_OVERLAYS);
 	cfg->anticheat_hook = obs_data_get_bool(settings, SETTING_ANTI_CHEAT_HOOK);
@@ -469,7 +495,7 @@ static inline bool capture_needs_reset(struct game_capture_config *cfg1, struct 
 	} else if (cfg1->force_shmem != cfg2->force_shmem) {
 		return true;
 
-	} else if (cfg1->limit_framerate != cfg2->limit_framerate) {
+	} else if (cfg1->limit_framerate != cfg2->limit_framerate || cfg1->frame_pacing != cfg2->frame_pacing) {
 		return true;
 
 	} else if (cfg1->capture_overlays != cfg2->capture_overlays) {
@@ -798,6 +824,7 @@ static inline bool init_hook_info(struct game_capture *gc)
 	gc->global_hook_info->force_shmem = gc->config.force_shmem;
 	gc->global_hook_info->UNUSED_use_scale = false;
 	gc->global_hook_info->allow_srgb_alias = true;
+	gc->global_hook_info->reserved[0] = gc->config.frame_pacing ? PACING_MAGIC : 0;
 	reset_frame_interval(gc);
 
 	obs_enter_graphics();
@@ -930,7 +957,13 @@ static inline bool inject_hook(struct game_capture *gc)
 		inject_path = obs_module_file("inject-helper32.exe");
 	}
 
-	hook_path = get_hook_path(gc->process_is_64bit);
+	/* Select the matching bundled build for this experiment. The installed
+	 * system-wide hook may be the same version without the pacing extension. */
+	hook_path = obs_module_file(gc->process_is_64bit ? "graphics-hook64-pacing.dll" : "graphics-hook32-pacing.dll");
+	if (!hook_path && gc->config.frame_pacing)
+		hook_path = obs_module_file(gc->process_is_64bit ? "graphics-hook64.dll" : "graphics-hook32.dll");
+	if (!hook_path)
+		hook_path = get_hook_path(gc->process_is_64bit);
 
 	if (!check_file_integrity(gc, inject_path, "inject helper")) {
 		goto cleanup;
@@ -1270,6 +1303,11 @@ static inline enum capture_result init_capture_data(struct game_capture *gc)
 	gc->cx = gc->global_hook_info->cx;
 	gc->cy = gc->global_hook_info->cy;
 	gc->pitch = gc->global_hook_info->pitch;
+	/* A resize may invalidate the old view before its replacement is ready. */
+	obs_enter_graphics();
+	release_pacing(gc);
+	obs_leave_graphics();
+	gc->map_bytes = gc->global_hook_info->map_size;
 
 	if (gc->data) {
 		UnmapViewOfFile(gc->data);
@@ -1301,7 +1339,7 @@ static inline enum capture_result init_capture_data(struct game_capture *gc)
 		return CAPTURE_FAIL;
 	}
 
-	gc->data = MapViewOfFile(gc->hook_data_map, FILE_MAP_ALL_ACCESS, 0, 0, gc->global_hook_info->map_size);
+	gc->data = MapViewOfFile(gc->hook_data_map, FILE_MAP_ALL_ACCESS, 0, 0, gc->map_bytes);
 	if (!gc->data) {
 		warn("init_capture_data: failed to map data view: %lu", GetLastError());
 		return CAPTURE_FAIL;
@@ -1594,6 +1632,67 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 	return success;
 }
 
+static void copy_paced_texture(struct game_capture *gc)
+{
+	struct paced_shtex *ring = gc->data;
+	struct pacing_cursor *p = &gc->pacing;
+	if (!ring || !InterlockedCompareExchange(&ring->ready, 0, 0))
+		return;
+
+	const uint32_t latest = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
+	const uint32_t next = pacing_next(p, latest);
+	const uint32_t slot = next % PACING_SLOTS;
+	uint32_t shown = p->shown;
+	if ((!p->started || next != shown) && !InterlockedCompareExchange(&ring->busy[slot], 1, 0)) {
+		const uint32_t now = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
+		if (now - next < PACING_SLOTS) {
+			gs_copy_texture(gc->texture, gc->paced_inputs[slot]);
+			gs_flush();
+			shown = next;
+		}
+		InterlockedExchange(&ring->busy[slot], 0);
+	} else if (!p->started) {
+		return;
+	}
+	if (!p->started && shown != next)
+		return;
+	pacing_record(p, latest, shown);
+	if (p->ticks && !(p->ticks % 600))
+		log_pacing(gc);
+}
+
+static bool init_pacing(struct game_capture *gc)
+{
+	struct paced_shtex *ring = gc->data;
+	if (gc->map_bytes != sizeof(*ring) || ring->magic != PACING_MAGIC)
+		return false;
+
+	gs_texture_t *first = gc->texture;
+	const uint32_t width = gs_texture_get_width(first);
+	const uint32_t height = gs_texture_get_height(first);
+	const enum gs_color_format format = gs_texture_get_color_format(first);
+	for (size_t i = 1; i < PACING_SLOTS; ++i) {
+		gs_texture_t *tex = gs_texture_open_shared(ring->handles[i - 1]);
+		gc->paced_inputs[i] = tex;
+		if (!tex || gs_texture_get_width(tex) != width || gs_texture_get_height(tex) != height ||
+		    gs_texture_get_color_format(tex) != format) {
+			release_pacing(gc);
+			return false;
+		}
+	}
+	gs_texture_t *snapshot = gs_texture_create(width, height, format, 1, NULL, 0);
+	if (!snapshot) {
+		release_pacing(gc);
+		return false;
+	}
+	gc->paced_inputs[0] = first;
+	gc->texture = snapshot;
+	gc->copy_texture = copy_paced_texture;
+	InterlockedExchange(&ring->enabled, 1);
+	info("Frame pacing R1: active (4 shared textures, one-frame target)");
+	return true;
+}
+
 static inline bool init_shtex_capture(struct game_capture *gc)
 {
 	obs_enter_graphics();
@@ -1633,6 +1732,8 @@ static inline bool init_shtex_capture(struct game_capture *gc)
 			gc->linear_sample = linear_sample;
 			gc->extra_texture = extra_texture;
 			gc->extra_texrender = extra_texrender;
+			if (gc->config.frame_pacing && !init_pacing(gc))
+				warn("Frame pacing R1 unavailable: using standard capture. Restart game with D3D11/12.");
 		} else {
 			gs_texture_destroy(texture);
 		}
@@ -1662,6 +1763,8 @@ static bool start_capture(struct game_capture *gc)
 			return false;
 		}
 
+		if (gc->config.frame_pacing)
+			warn("Frame pacing R1 unavailable in shared memory mode");
 		info("memory capture successful");
 	} else {
 		if (!init_shtex_capture(gc)) {
@@ -1881,7 +1984,7 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 	UNUSED_PARAMETER(unused);
 
 	struct game_capture *gc = data;
-	if (!gc->texture || !gc->active)
+	if (!gc->texture || !gc->active || (gc->paced_inputs[0] && !gc->pacing.started))
 		return;
 
 	const bool allow_transparency = gc->config.allow_transparency;
@@ -2270,6 +2373,7 @@ static obs_properties_t *game_capture_properties(void *data)
 	obs_properties_add_bool(ppts, SETTING_PREMULTIPLIED_ALPHA, TEXT_PREMULTIPLIED_ALPHA);
 
 	obs_properties_add_bool(ppts, SETTING_LIMIT_FRAMERATE, TEXT_LIMIT_FRAMERATE);
+	obs_properties_add_bool(ppts, SETTING_FRAME_PACING, obs_module_text("GameCapture.FramePacing"));
 
 	obs_properties_add_bool(ppts, SETTING_CURSOR, TEXT_CAPTURE_CURSOR);
 

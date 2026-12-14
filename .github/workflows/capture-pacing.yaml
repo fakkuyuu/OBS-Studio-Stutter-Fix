@@ -1,0 +1,68 @@
+name: Build Game Capture pacing test
+on:
+  push:
+    branches: [experiment/game-capture-pacing]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Test pacing policy
+        shell: pwsh
+        run: |
+          clang -std=c17 -Wall -Wextra -Werror test/win/capture-pacing.c -o pacing-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./pacing-test.exe
+      - name: Install MSVC 14.44 ATL
+        shell: pwsh
+        run: |
+          # https://github.com/microsoft/vswhere
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+
+          $vsPath = & $vswhere -latest -property installationPath
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+
+          # manually download 14.44 ATL
+          $argList = "modify --installPath `"$vsPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart --nocache"
+          $proc = Start-Process -FilePath $installer -ArgumentList $argList -Wait -PassThru
+
+          # error if exit code is not 0 or 3010 (success but wants a reboot)
+          # https://learn.microsoft.com/en-us/visualstudio/install/use-command-line-parameters-to-install-visual-studio?view=visualstudio#error-codes
+          if ($proc.ExitCode -notin 0, 3010) { throw "bad exit code: $($proc.ExitCode)" }
+
+          # sanity check to verify file exists now
+          if (-not (Test-Path -Path "$vsPath\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h")) {
+            throw "ATL header not found"
+          }
+      - name: Build Windows capture and its dependencies
+        shell: pwsh
+        run: |
+          # Local only. This fork has no upstream tags for CMake's nested x86 build.
+          git tag 33.0.3-pacing-r1 HEAD
+          cmake --preset windows-x64 -DENABLE_BROWSER=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build_x64 --config RelWithDebInfo --target win-capture --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = "bundle/core/win-capture"
+          New-Item -ItemType Directory -Force "$dir/data/locale" | Out-Null
+          foreach ($name in "win-capture.dll", "graphics-hook64.dll", "graphics-hook32.dll") {
+            $dll = Get-ChildItem build_x64,build_x86 -Recurse -File -Filter $name | Select-Object -First 1
+            if (!$dll) { throw "Missing $name" }
+            if ($name -eq "win-capture.dll") {
+              Copy-Item $dll.FullName "$dir/$name"
+            } else {
+              Copy-Item $dll.FullName "$dir/data/$($dll.BaseName)-pacing.dll"
+            }
+          }
+          Copy-Item plugins/win-capture/data/locale/en-US.ini,plugins/win-capture/data/locale/ja-JP.ini "$dir/data/locale/"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: OBS-Pacing-R1-windows-x64
+          path: bundle/
+          if-no-files-found: error

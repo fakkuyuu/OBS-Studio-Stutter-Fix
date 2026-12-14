@@ -11,6 +11,7 @@
 #include <detours.h>
 
 #include "dxgi-helpers.hpp"
+#include "paced-textures.hpp"
 
 #define MAX_BACKBUFFERS 8
 
@@ -42,6 +43,7 @@ struct d3d12_data {
 };
 
 static struct d3d12_data data = {};
+static paced_textures pacing = {};
 
 extern thread_local int dxgi_presenting;
 extern ID3D12CommandQueue *dxgi_possible_swap_queues[8];
@@ -50,6 +52,7 @@ extern bool dxgi_present_attempted;
 
 void d3d12_free(void)
 {
+	pacing.release();
 	if (data.copy_tex) {
 		data.copy_tex->Release();
 	}
@@ -189,8 +192,7 @@ static bool d3d12_shtex_init(ID3D12Device *device, HWND window, UINT count)
 	if (!create_d3d12_tex(count)) {
 		return false;
 	}
-	if (!capture_init_shtex(&data.shtex_info, window, data.cx, data.cy, data.format, false,
-				(uintptr_t)data.handle)) {
+	if (!pacing.init(&data.shtex_info, window, data.device11, data.copy_tex, data.handle, data.format)) {
 		return false;
 	}
 
@@ -299,10 +301,16 @@ static inline void d3d12_shtex_capture(IDXGISwapChain *swap)
 		if (SUCCEEDED(data.device11on12->CreateWrappedResource(
 			    backbuffer12, &rf11, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT,
 			    IID_PPV_ARGS(&backbuffer)))) {
-			data.device11on12->AcquireWrappedResources(&backbuffer, 1);
-			d3d12_copy_texture(data.copy_tex, backbuffer);
-			data.device11on12->ReleaseWrappedResources(&backbuffer, 1);
-			data.context11->Flush();
+			bool buffered;
+			ID3D11Texture2D *target = pacing.begin(data.copy_tex, buffered);
+			if (target) {
+				data.device11on12->AcquireWrappedResources(&backbuffer, 1);
+				d3d12_copy_texture(target, backbuffer);
+				data.device11on12->ReleaseWrappedResources(&backbuffer, 1);
+				data.context11->Flush();
+				if (buffered)
+					pacing.publish();
+			}
 
 			if (!dxgi_1_4) {
 				if (++data.cur_backbuffer >= data.backbuffer_count) {

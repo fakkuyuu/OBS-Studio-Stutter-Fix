@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "hook-helpers.h"
+#include "capture-pacing.h"
 
 #define EVENT_CAPTURE_RESTART L"CaptureHook_Restart"
 #define EVENT_CAPTURE_STOP L"CaptureHook_Stop"
@@ -74,6 +75,18 @@ struct shmem_data {
 
 struct shtex_data {
 	uint32_t tex_handle;
+};
+
+/* Private extension, requested through reserved[0]. Legacy consumers
+ * still see the original single handle at offset zero. */
+struct paced_shtex {
+	struct shtex_data base;
+	uint32_t magic;
+	uint32_t handles[PACING_SLOTS - 1];
+	volatile LONG enabled;
+	volatile LONG latest;
+	volatile LONG ready;
+	volatile LONG busy[PACING_SLOTS];
 };
 
 enum capture_type {
