@@ -23,7 +23,7 @@ namespace {
 QString root;
 QPointer<QMainWindow> window;
 QPointer<QObject> lifetime;
-QPointer<QAction> checkAction, undoAction;
+QPointer<QAction> checkAction, undoAction, autoAction;
 bool busy = false;
 int current = 0;
 const QString title = QStringLiteral("Pacing Update");
@@ -106,7 +106,7 @@ void query(bool manual, int download = 0)
 {
 	if (!lifetime || !window || !checkAction || !undoAction || (!download && busy))
 		return;
-	if (!manual && (active() || !window->isVisible()))
+	if (!manual && (!autoAction || !autoAction->isChecked() || active() || !window->isVisible()))
 		return;
 	busy = true;
 	checkAction->setEnabled(false);
@@ -151,7 +151,7 @@ void query(bool manual, int download = 0)
 				tell(trP("更新はありません。現在の実験版は R3.%1 です。", "No updates available. Current build: R3.%1.").arg(current));
 			return;
 		}
-		if (!manual && (active() || !window->isVisible())) {
+		if (!manual && (!autoAction || !autoAction->isChecked() || active() || !window->isVisible())) {
 			available();
 			return;
 		}
@@ -201,7 +201,18 @@ void eventCallback(enum obs_frontend_event event, void *)
 	});
 	blog(LOG_INFO, "[Pacing] R3.%d portable updater ready", current);
 	auto *cfg = obs_frontend_get_app_config();
-	if (cfg && config_get_bool(cfg, "General", "EnableAutoUpdates"))
+	autoAction = new QAction(trP("起動時に実験版の更新を確認", "Check for Pacing Updates on Startup"), lifetime);
+	autoAction->setCheckable(true);
+	autoAction->setChecked(cfg && config_get_bool(cfg, "Pacing", "AutoCheck"));
+	if (cfg && !config_has_user_value(cfg, "Pacing", "AutoCheck"))
+		autoAction->setChecked(config_get_bool(cfg, "General", "EnableAutoUpdates"));
+	menu->insertAction(undoAction, autoAction);
+	QObject::connect(autoAction.data(), &QAction::toggled, lifetime.data(), [](bool enabled) {
+		auto *config = obs_frontend_get_app_config();
+		if (config)
+			config_set_bool(config, "Pacing", "AutoCheck", enabled);
+	});
+	if (autoAction->isChecked())
 		QTimer::singleShot(8000, lifetime.data(), [] { query(false); });
 }
 } // namespace

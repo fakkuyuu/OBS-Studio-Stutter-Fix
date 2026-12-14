@@ -29,9 +29,9 @@ jobs:
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           $flags = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/reference:System.Web.Extensions.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Windows.Forms.dll')
           New-Item -ItemType Directory -Force 'bundle/plugins/pacing-update/data' | Out-Null
-          & $csc @flags /target:winexe /out:bundle/PacingUpdate.exe plugins/pacing-update/Updater.cs
+          & $csc @flags /target:winexe /out:bundle\PacingUpdate.exe plugins\pacing-update\Updater.cs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $csc @flags /target:exe /define:SELFTEST /out:test-update.exe plugins/pacing-update/Updater.cs
+          & $csc @flags /target:exe /define:SELFTEST /out:test-update.exe plugins\pacing-update\Updater.cs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           [IO.File]::WriteAllText((Join-Path $PWD 'bundle/plugins/pacing-update/data/build.txt'),$env:GITHUB_RUN_NUMBER,[Text.Encoding]::ASCII)
           Set-Content -Encoding ascii -Path bundle/disable_updater.txt -Value 'Pacing experimental channel'
@@ -93,7 +93,7 @@ jobs:
           [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle).Path,(Join-Path $PWD 'Pacing.zip'))
           ./test-update.exe Pacing.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $csc @flags /target:winexe '/resource:Pacing.zip,Pacing.zip' /out:Install-Pacing-R3.exe plugins/pacing-update/Updater.cs
+          & $csc @flags /target:winexe '/resource:Pacing.zip,Pacing.zip' /out:Install-Pacing-R3.exe plugins\pacing-update\Updater.cs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
