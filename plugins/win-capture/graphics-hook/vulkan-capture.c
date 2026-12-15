@@ -1227,7 +1227,7 @@ static void vk_capture(struct vk_data *data, VkQueue queue, const VkPresentInfoK
 	 * for a paced copy on the game's presentation thread. */
 	if (swap == data->cur_swap && swap->pacing.ring)
 		vk_pacing_poll(&swap->pacing, data->device, data->funcs.GetFenceStatus);
-	if (capture_ready()) {
+	if (paced_capture_ready(swap->pacing.ring, &swap->pacing.gate)) {
 		if (swap != data->cur_swap) {
 			vk_shtex_free(data);
 			return;

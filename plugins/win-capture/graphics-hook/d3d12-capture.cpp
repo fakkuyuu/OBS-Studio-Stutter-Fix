@@ -335,7 +335,7 @@ void d3d12_capture(void *swap_ptr, void *)
 	if (capture_should_init()) {
 		d3d12_init(swap);
 	}
-	if (data.handle != nullptr && capture_ready()) {
+	if (data.handle != nullptr && paced_capture_ready(pacing.ring, &pacing.gate)) {
 		d3d12_shtex_capture(swap);
 	}
 }

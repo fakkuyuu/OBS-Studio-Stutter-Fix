@@ -5,6 +5,7 @@
  * across queues, but OBS must see a contiguous sequence of completed copies. */
 struct vk_pacing {
 	struct paced_shtex *ring;
+	struct pacing_gate gate;
 	VkFence pending[PACING_SLOTS];
 	uint32_t submitted;
 	uint32_t published;

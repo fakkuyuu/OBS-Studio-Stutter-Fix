@@ -16,6 +16,9 @@ struct pacing_cursor {
 	uint32_t latest_skips;
 	uint32_t repeats;
 	uint32_t skips;
+	uint32_t early;
+	uint32_t rescued;
+	bool pending_retry;
 };
 
 /* Sequence zero is valid after wrap. Consume in order while there is
@@ -45,4 +48,42 @@ static inline void pacing_record(struct pacing_cursor *cursor, uint32_t latest, 
 	cursor->previous = latest;
 	cursor->shown = shown;
 	cursor->started = true;
+}
+
+/* When a game stalls briefly then catches up, the normal 2x rate guard
+ * can discard the second present. Allow a single shorter interval only
+ * after a long one. Never accumulate credit across a pause. */
+struct pacing_gate {
+	uint64_t last;
+	bool catchup;
+};
+
+static inline bool pacing_gate_ready(struct pacing_gate *g, uint64_t now, uint64_t interval)
+{
+	if (!interval || !g->last || now < g->last) {
+		g->last = now;
+		g->catchup = false;
+		return true;
+	}
+	const uint64_t elapsed = now - g->last;
+	if (elapsed < interval) {
+		if (!g->catchup || elapsed < interval / 2)
+			return false;
+		g->last = now;
+		g->catchup = false;
+	} else {
+		g->catchup = elapsed >= 2 * interval + interval / 2;
+		g->last = elapsed > 2 * interval ? now : g->last + interval;
+	}
+	return true;
+}
+
+/* One shared, bounded grace period for the graphics thread. Do not spin
+ * repeatedly for paused games, slow sources, or when rendering runs late. */
+static inline uint64_t pacing_retry_deadline(uint64_t tick, uint64_t now, uint64_t interval, uint64_t last_wait)
+{
+	if (interval < 8000000 || !tick || now < tick || now - tick >= interval / 4 ||
+	    (last_wait && tick >= last_wait && tick - last_wait < 8 * interval))
+		return 0;
+	return now + 500000;
 }

@@ -2,8 +2,123 @@
 #include <assert.h>
 #include <stdio.h>
 
+/* Run the real reader with deterministic clocks and simulated textures. */
+typedef int32_t LONG;
+struct paced_shtex {
+	volatile LONG busy[PACING_SLOTS], latest, ready;
+};
+struct game_capture {
+	struct paced_shtex *data;
+	struct pacing_cursor pacing;
+	uint32_t *texture, *paced_inputs[PACING_SLOTS];
+};
+static struct paced_shtex ring;
+static uint64_t tick, now, publish_at;
+static unsigned copied;
+static LONG InterlockedExchange(volatile LONG *v, LONG value)
+{
+	LONG before = *v;
+	*v = value;
+	return before;
+}
+static LONG InterlockedCompareExchange(volatile LONG *v, LONG value, LONG expected)
+{
+	return *v == expected ? InterlockedExchange(v, value) : *v;
+}
+static void gs_copy_texture(uint32_t *dest, const uint32_t *src)
+{
+	copied++;
+	*dest = *src;
+}
+static void gs_flush(void) {}
+static void log_pacing(struct game_capture *gc) { (void)gc; }
+static uint64_t obs_get_video_frame_time(void) { return tick; }
+static uint64_t os_gettime_ns(void) { return now; }
+static uint64_t obs_get_frame_interval_ns(void) { return 16666667; }
+static void YieldProcessor(void)
+{
+	now += 125;
+	if (publish_at && now >= publish_at) {
+		ring.latest++;
+		publish_at = 0;
+	}
+}
+#include "../../plugins/win-capture/paced-copy.h"
+
+static void check_retry(void)
+{
+	uint32_t output = 0, slots[] = {4, 1, 2, 3};
+	struct game_capture gc = { .data = &ring, .texture = &output,
+				   .paced_inputs = {slots, slots+1, slots+2, slots+3} };
+	ring.ready = 1;
+	ring.latest = 2;
+	tick = now = 1000000000;
+	copy_paced_texture(&gc);
+	assert(output == 1);
+	copy_paced_texture(&gc);
+	assert(output == 2 && !gc.pacing.pending_retry);
+
+	/* A new frame between the tick and first render needs no wait. */
+	copy_paced_texture(&gc);
+	assert(gc.pacing.pending_retry);
+	ring.latest = 3;
+	retry_paced_texture(&gc);
+	assert(!gc.pacing.pending_retry && gc.pacing.rescued == 1 && now == tick && output == 3);
+	copy_paced_texture(&gc);
+	publish_at = now + 300000;
+	retry_paced_texture(&gc);
+	assert(output == 4 && copied == 4 && gc.pacing.rescued == 2 && !gc.pacing.repeats);
+
+	/* Avoid spinning on consecutive misses. Do not sample busy slots. */
+	tick = now = tick + 16666667;
+	copy_paced_texture(&gc);
+	retry_paced_texture(&gc);
+	assert(now == tick && gc.pacing.repeats == 1);
+	ring.latest = 5;
+	slots[1] = 5;
+	ring.busy[1] = 1;
+	copy_paced_texture(&gc);
+	retry_paced_texture(&gc);
+	assert(ring.busy[1] && copied == 4 && gc.pacing.repeats == 2);
+	ring.busy[1] = 0;
+	copy_paced_texture(&gc);
+	assert(output == 5 && copied == 5 && !gc.pacing.skips);
+
+	/* No render between ticks: account for the pending sample once. */
+	tick = now = tick + 200000000;
+	copy_paced_texture(&gc);
+	copy_paced_texture(&gc);
+	assert(gc.pacing.repeats == 3);
+	retry_paced_texture(&gc);
+	assert(now - tick == 500000 && gc.pacing.repeats == 4 && copied == 5);
+	assert(!pacing_retry_deadline(tick, tick + 5000000, 16666667, 0));
+	assert(!pacing_retry_deadline(tick, tick, 4000000, 0));
+	puts("Late frame: recovered before draw and +300 us; pause, lock and wait budget passed");
+}
+
+static void check_gate(void)
+{
+	struct pacing_gate g = {0};
+	const uint64_t period = 8333333;
+	uint64_t t = 1000000000;
+	assert(pacing_gate_ready(&g, t, period));
+	assert(pacing_gate_ready(&g, t += 27000000, period));
+	assert(!pacing_gate_ready(&g, t + 1000000, period));
+	assert(pacing_gate_ready(&g, t += 6000000, period));
+	assert(!pacing_gate_ready(&g, t + 6000000, period));
+	unsigned accepted = 0;
+	for (unsigned n = 0; n < 1000; n++) {
+		t += 1000000;
+		accepted += pacing_gate_ready(&g, t, period);
+	}
+	assert(accepted == 120);
+	puts("Rate guard: 27 ms + 6 ms catch-up accepted, sustained 1000 fps limited to 120");
+}
+
 int main(void)
 {
+	check_retry();
+	check_gate();
 	struct pacing_cursor p = {0};
 	uint32_t latest = UINT32_MAX - 500;
 	for (uint32_t tick = 0; tick < 3601; ++tick) {

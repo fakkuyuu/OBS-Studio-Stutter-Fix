@@ -192,6 +192,16 @@ static inline bool capture_ready(void)
 	return capture_active() && frame_ready(global_hook_info->frame_interval);
 }
 
+static inline bool paced_capture_ready(struct paced_shtex *ring, struct pacing_gate *gate)
+{
+	if (!capture_active())
+		return false;
+	if (!ring || global_hook_info->reserved[1] != PACING_MAGIC ||
+	    !InterlockedCompareExchange(&ring->enabled, 0, 0))
+		return capture_ready();
+	return pacing_gate_ready(gate, os_gettime_ns(), global_hook_info->frame_interval);
+}
+
 static inline bool capture_stopped(void)
 {
 	return WaitForSingleObject(signal_stop, 0) == WAIT_OBJECT_0;

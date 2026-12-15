@@ -8,6 +8,7 @@ struct paced_textures {
 	ID3D11Texture2D *extra[PACING_SLOTS - 1];
 	paced_shtex *ring;
 	uint32_t sequence;
+	pacing_gate gate;
 
 	void release()
 	{
@@ -18,6 +19,7 @@ struct paced_textures {
 		}
 		ring = nullptr;
 		sequence = 0;
+		gate = {};
 	}
 
 	bool init(shtex_data **info, HWND window, ID3D11Device *device, ID3D11Texture2D *first, HANDLE handle,
