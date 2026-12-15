@@ -6,6 +6,11 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QFileDialog>
+#include <QSaveFile>
+#include <QProcessEnvironment>
+#include <windows.h>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMainWindow>
@@ -168,6 +173,79 @@ void query(bool manual, int download = 0)
 	job->start(root + "/PacingUpdate.exe", {QStringLiteral("check"), QString::number(download)});
 }
 
+// Ask the Vulkan loader for the portable layer only in the emulator process.
+// An installed OBS layer can otherwise claim this game before capture starts.
+void launchVulkan()
+{
+	if (busy || !window)
+		return;
+	HANDLE token = nullptr;
+	TOKEN_ELEVATION elevation{};
+	DWORD returned = 0;
+	const bool known = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+			   GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &returned);
+	if (token)
+		CloseHandle(token);
+	if (!known || elevation.TokenIsElevated) {
+		tell(trP("Vulkan 用に OBS を管理者権限なしで起動し直してください。",
+			 "For Vulkan, restart OBS without administrator privileges."));
+		return;
+	}
+
+	auto *cfg = obs_frontend_get_app_config();
+	const char *last = cfg ? config_get_string(cfg, "Pacing", "PCSX2Path") : nullptr;
+	const QString previous = last ? QString::fromUtf8(last) : QString();
+	const auto exe = QFileDialog::getOpenFileName(window, trP("起動する PCSX2 を選択", "Select PCSX2 to launch"),
+						   previous, "PCSX2 (pcsx2*.exe)");
+	if (exe.isEmpty() || !window || !lifetime)
+		return;
+	const QFileInfo file(exe);
+	DWORD kind = 0;
+	if (!file.fileName().startsWith("pcsx2", Qt::CaseInsensitive) ||
+	    file.suffix().compare("exe", Qt::CaseInsensitive) ||
+	    !GetBinaryTypeW(QDir::toNativeSeparators(exe).toStdWString().c_str(), &kind) || kind != SCS_64BIT_BINARY) {
+		tell(trP("64ビット版 PCSX2 の実行ファイルを選択してください。", "Select a 64-bit PCSX2 executable."));
+		return;
+	}
+
+	const auto folder = root + "/pacing-state/vulkan-x64";
+	const auto dll = root + "/core/win-capture/data/graphics-hook64-pacing.dll";
+	const QString name = QStringLiteral("VK_LAYER_OBS_pacing");
+	const QJsonObject layer{{"name", name}, {"type", "GLOBAL"}, {"library_path", QDir::toNativeSeparators(dll)},
+				{"api_version", "1.3.216"}, {"implementation_version", "1"},
+				{"description", "Pacing portable capture"},
+				{"functions", QJsonObject{{"vkNegotiateLoaderLayerInterfaceVersion", "OBS_Negotiate"}}}};
+	const auto json = QJsonDocument(QJsonObject{{"file_format_version", "1.1.2"}, {"layer", layer}}).toJson();
+	QSaveFile manifest(folder + "/pacing.json");
+	if (folder.contains(';') || !QFileInfo::exists(dll) || !QDir().mkpath(folder) ||
+	    !manifest.open(QIODevice::WriteOnly) || manifest.write(json) != json.size() || !manifest.commit()) {
+		tell(trP("Vulkan 用の設定ファイルを作成できません。", "Could not create the Vulkan layer manifest."));
+		return;
+	}
+
+	auto env = QProcessEnvironment::systemEnvironment();
+	// Preserve user-specified explicit layers. Do not register a system layer.
+	const QString key = env.contains("VK_LAYER_PATH") ? "VK_LAYER_PATH" : "VK_ADD_LAYER_PATH";
+	const auto prepend = [&env](const QString &k, const QString &value) {
+		const auto old = env.value(k);
+		env.insert(k, old.isEmpty() ? value : value + ";" + old);
+	};
+	prepend(key, QDir::toNativeSeparators(folder));
+	prepend("VK_INSTANCE_LAYERS", name);
+	env.insert("DISABLE_VULKAN_OBS_CAPTURE", "1");
+	QProcess game;
+	game.setProgram(file.absoluteFilePath());
+	game.setWorkingDirectory(file.absolutePath());
+	game.setProcessEnvironment(env);
+	if (!game.startDetached()) {
+		tell(trP("PCSX2 を起動できません。", "Could not start PCSX2."));
+		return;
+	}
+	if (cfg)
+		config_set_string(cfg, "Pacing", "PCSX2Path", exe.toUtf8().constData());
+	blog(LOG_INFO, "[Pacing] Launched PCSX2 with portable Vulkan layer requested");
+}
+
 void eventCallback(enum obs_frontend_event event, void *)
 {
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
@@ -186,6 +264,10 @@ void eventCallback(enum obs_frontend_event event, void *)
 		return;
 	}
 	lifetime = new QObject(window);
+	const auto launchLabel = trP("PCSX2 を起動（Vulkan 実験版）…", "Launch PCSX2 (Vulkan Pacing)…");
+	auto *launch = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(launchLabel.toUtf8().constData()));
+	if (launch)
+		QObject::connect(launch, &QAction::triggered, lifetime.data(), launchVulkan);
 	upstream->setVisible(false);
 	checkAction = new QAction(trP("更新を確認（実験版 R3.%1）", "Check for Updates (Pacing R3.%1)").arg(current), lifetime);
 	undoAction = new QAction(trP("実験版を前の状態に戻す…", "Restore Previous Pacing Build…"), lifetime);

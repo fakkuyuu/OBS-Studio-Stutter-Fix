@@ -40,6 +40,7 @@ struct vk_device_funcs {
 	DEF_FUNC(AllocateCommandBuffers);
 	DEF_FUNC(CreateFence);
 	DEF_FUNC(DestroyFence);
+	DEF_FUNC(GetFenceStatus);
 	DEF_FUNC(WaitForFences);
 	DEF_FUNC(ResetFences);
 	DEF_FUNC(CreateImageView);

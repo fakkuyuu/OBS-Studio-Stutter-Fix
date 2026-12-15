@@ -1733,7 +1733,7 @@ static inline bool init_shtex_capture(struct game_capture *gc)
 			gc->extra_texture = extra_texture;
 			gc->extra_texrender = extra_texrender;
 			if (gc->config.frame_pacing && !init_pacing(gc))
-				warn("Frame pacing R1 unavailable: using standard capture. Restart game with D3D11/12.");
+				warn("Frame pacing R1 unavailable: using standard capture. Restart the game. For Vulkan, launch PCSX2 from the Pacing entry under Tools.");
 		} else {
 			gs_texture_destroy(texture);
 		}

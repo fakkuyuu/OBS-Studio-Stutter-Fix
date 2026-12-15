@@ -20,6 +20,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./pacing-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang -std=c17 -Wall -Wextra -Werror test/win/vulkan-pacing.c -o vulkan-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./vulkan-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           clang++ -std=c++17 -Wall -Wextra -Werror test/win/preview-pacing.cpp -o preview-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./preview-test.exe
