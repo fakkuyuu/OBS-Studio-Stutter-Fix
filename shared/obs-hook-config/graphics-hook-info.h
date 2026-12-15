@@ -93,6 +93,13 @@ struct paced_shtex {
 	volatile LONG busy[PACING_SLOTS];
 };
 
+/* Only allocate this tail when both ends negotiated R5. The R4.9
+ * prefix and size remain unchanged when using the original policy. */
+struct timed_shtex {
+	struct paced_shtex base;
+	struct pacing_stamp stamp[PACING_SLOTS];
+};
+
 enum capture_type {
 	CAPTURE_TYPE_MEMORY,
 	CAPTURE_TYPE_TEXTURE,

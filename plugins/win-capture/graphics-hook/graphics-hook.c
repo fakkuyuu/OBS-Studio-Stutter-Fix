@@ -548,7 +548,9 @@ bool capture_init_shtex(struct shtex_data **data, HWND window, uint32_t cx, uint
 bool capture_init_paced(struct shtex_data **data, HWND window, uint32_t cx, uint32_t cy, uint32_t format, bool flip,
 			uintptr_t handle, const uint32_t *extra)
 {
-	const uint32_t size = extra ? sizeof(struct paced_shtex) : sizeof(struct shtex_data);
+	const bool timed = extra && global_hook_info->reserved[2] == PACING_TIME_MAGIC;
+	const uint32_t size = timed ? sizeof(struct timed_shtex)
+				    : extra ? sizeof(struct paced_shtex) : sizeof(struct shtex_data);
 	if (!init_shared_info(size, window)) {
 		hlog("capture_init_shtex: Failed to initialize memory");
 		return false;
@@ -557,8 +559,8 @@ bool capture_init_paced(struct shtex_data **data, HWND window, uint32_t cx, uint
 	*data = shmem_info;
 	if (extra) {
 		struct paced_shtex *ring = shmem_info;
-		memset(ring, 0, sizeof(*ring));
-		ring->magic = PACING_MAGIC;
+		memset(ring, 0, size);
+		ring->magic = timed ? PACING_TIME_MAGIC : PACING_MAGIC;
 		memcpy(ring->handles, extra, sizeof(ring->handles));
 	}
 	(*data)->tex_handle = (uint32_t)handle;

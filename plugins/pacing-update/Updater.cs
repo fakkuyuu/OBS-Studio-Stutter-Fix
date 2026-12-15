@@ -297,7 +297,7 @@ static class Updater
             var files = Unpack(data.ToArray(), false);
             int build = Number(files);
             Require(build > Installed(), "同じか新しいバージョンが既に導入されています。");
-            string question = Root + "\n\n実験版 R4." + build + " を導入して起動しますか？\nこのフォルダーだけ、本家の更新確認を実験版用に切り替えます。\n設定とシーンは保持されます。";
+            string question = Root + "\n\n実験版 R5." + build + " を導入して起動しますか？\nこのフォルダーだけ、本家の更新確認を実験版用に切り替えます。\n設定とシーンは保持されます。";
             if (MessageBox.Show(question, "Pacing Update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             Install(files);
             Restart();

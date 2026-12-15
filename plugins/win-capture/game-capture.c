@@ -39,6 +39,7 @@
 #define SETTING_PREMULTIPLIED_ALPHA  "premultiplied_alpha"
 #define SETTING_PIXEL_PROBE          "pixel_probe"
 #define SETTING_FRAME_PACING         "frame_pacing"
+#define SETTING_GAME_TIME            "game_present_time"
 #define SETTING_LIMIT_FRAMERATE      "limit_framerate"
 #define SETTING_CAPTURE_OVERLAYS     "capture_overlays"
 #define SETTING_ANTI_CHEAT_HOOK      "anti_cheat_hook"
@@ -110,6 +111,7 @@ struct game_capture_config {
 	bool allow_transparency;
 	bool premultiplied_alpha;
 	bool frame_pacing;
+	bool game_time;
 	bool pixel_probe;
 	bool limit_framerate;
 	bool capture_overlays;
@@ -326,6 +328,9 @@ static void log_pacing(struct game_capture *gc)
 	if (p->ticks)
 		info("Frame pacing R1: ticks=%u latest-only(repeat=%u skip=%u) buffered(repeat=%u skip=%u) late_saved=%u",
 		     p->ticks, p->latest_repeats, p->latest_skips, p->repeats, p->skips, p->rescued);
+	if (p->timed && p->ticks)
+		info("Game timing R5: target=1.5 frames last_age_ms=%.3f clock_holds=%u clock_skips=%u",
+		     (double)p->age_ns / 1000000.0, p->clock_holds, p->clock_skips);
 	if (gc->paced_inputs[0] && gc->data) {
 		struct paced_shtex *ring = gc->data;
 		if (ring->handles[0])
@@ -491,6 +496,7 @@ static inline void get_config(struct game_capture_config *cfg, obs_data_t *setti
 	cfg->premultiplied_alpha = obs_data_get_bool(settings, SETTING_PREMULTIPLIED_ALPHA);
 	cfg->pixel_probe = obs_data_get_bool(settings, SETTING_PIXEL_PROBE);
 	cfg->frame_pacing = obs_data_get_bool(settings, SETTING_FRAME_PACING);
+	cfg->game_time = cfg->frame_pacing && obs_data_get_bool(settings, SETTING_GAME_TIME);
 	cfg->limit_framerate = obs_data_get_bool(settings, SETTING_LIMIT_FRAMERATE);
 	cfg->capture_overlays = obs_data_get_bool(settings, SETTING_CAPTURE_OVERLAYS);
 	cfg->anticheat_hook = obs_data_get_bool(settings, SETTING_ANTI_CHEAT_HOOK);
@@ -521,6 +527,7 @@ static inline bool capture_needs_reset(struct game_capture_config *cfg1, struct 
 		return true;
 
 	} else if (cfg1->limit_framerate != cfg2->limit_framerate || cfg1->frame_pacing != cfg2->frame_pacing ||
+		   cfg1->game_time != cfg2->game_time ||
 		   (cfg1->frame_pacing && cfg1->pixel_probe != cfg2->pixel_probe)) {
 		return true;
 
@@ -854,6 +861,7 @@ static inline bool init_hook_info(struct game_capture *gc)
 	gc->global_hook_info->reserved[0] = gc->config.frame_pacing ? PACING_MAGIC : 0;
 	gc->global_hook_info->reserved[1] =
 		gc->config.frame_pacing && !gc->config.limit_framerate ? PACING_MAGIC : 0;
+	gc->global_hook_info->reserved[2] = gc->config.game_time ? PACING_TIME_MAGIC : 0;
 	reset_frame_interval(gc);
 
 	obs_enter_graphics();
@@ -1666,7 +1674,8 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 static bool init_pacing(struct game_capture *gc)
 {
 	struct paced_shtex *ring = gc->data;
-	if (gc->map_bytes != sizeof(*ring) || ring->magic != PACING_MAGIC)
+	const bool timed = gc->map_bytes == sizeof(struct timed_shtex) && ring->magic == PACING_TIME_MAGIC;
+	if (!timed && (gc->map_bytes != sizeof(*ring) || ring->magic != PACING_MAGIC))
 		return false;
 
 	gs_texture_t *first = gc->texture;
@@ -1696,9 +1705,12 @@ static bool init_pacing(struct game_capture *gc)
 	gc->copy_texture = copy_paced_texture;
 	if (gc->config.pixel_probe && gs_get_device_type() == GS_DEVICE_DIRECT3D_11)
 		gc->probe = bzalloc(sizeof(*gc->probe));
+	gc->pacing.timed = timed && gc->config.game_time;
 	InterlockedExchange(&ring->enabled, 1);
-	info("Frame pacing R1: active (4 shared textures, one-frame target, %s)",
-	     keyed ? "DX11 keyed sync" : "standard ring");
+	if (gc->config.game_time && !timed)
+		warn("R5 timestamps unavailable, using R4.9. Restart the game to load the updated hook.");
+	info("Frame pacing: active (4 shared textures, %s, %s)", keyed ? "DX11 keyed sync" : "standard ring",
+	     gc->pacing.timed ? "R5 game timestamps" : "R4.9 sequential");
 	return true;
 }
 
@@ -2238,6 +2250,7 @@ static void game_capture_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, SETTING_TRANSPARENCY, false);
 	obs_data_set_default_bool(settings, SETTING_PREMULTIPLIED_ALPHA, false);
 	obs_data_set_default_bool(settings, SETTING_PIXEL_PROBE, true);
+	obs_data_set_default_bool(settings, SETTING_GAME_TIME, false);
 	obs_data_set_default_bool(settings, SETTING_LIMIT_FRAMERATE, false);
 	obs_data_set_default_bool(settings, SETTING_CAPTURE_OVERLAYS, false);
 	obs_data_set_default_bool(settings, SETTING_ANTI_CHEAT_HOOK, true);
@@ -2325,6 +2338,14 @@ static bool window_not_blacklisted(const char *title, const char *class, const c
 	return !is_blacklisted_exe(exe);
 }
 
+static bool pacing_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	const bool enabled = obs_data_get_bool(settings, SETTING_FRAME_PACING);
+	obs_property_set_enabled(obs_properties_get(props, SETTING_GAME_TIME), enabled);
+	return true;
+}
+
 static obs_properties_t *game_capture_properties(void *data)
 {
 	HMONITOR monitor;
@@ -2396,7 +2417,28 @@ static obs_properties_t *game_capture_properties(void *data)
 	obs_properties_add_bool(ppts, SETTING_PREMULTIPLIED_ALPHA, TEXT_PREMULTIPLIED_ALPHA);
 
 	obs_properties_add_bool(ppts, SETTING_LIMIT_FRAMERATE, TEXT_LIMIT_FRAMERATE);
-	obs_properties_add_bool(ppts, SETTING_FRAME_PACING, obs_module_text("GameCapture.FramePacing"));
+	p = obs_properties_add_bool(ppts, SETTING_FRAME_PACING, obs_module_text("GameCapture.FramePacing"));
+	obs_property_set_modified_callback(p, pacing_changed);
+	p = obs_properties_add_bool(ppts, SETTING_GAME_TIME, obs_module_text("GameCapture.GameTime"));
+	obs_property_set_long_description(p, obs_module_text("GameCapture.GameTime.Help"));
+	/* Report the active policy when the user opens properties. A checked
+	 * setting alone cannot prove that the running game loaded this hook. */
+	if (data) {
+		struct game_capture *gc = data;
+		obs_enter_graphics();
+		const bool active = gc->capturing && gc->config.frame_pacing;
+		const bool buffered = gc->paced_inputs[0] != NULL;
+		const bool timed = gc->pacing.timed;
+		const bool fallback = !buffered || (gc->config.game_time && !timed);
+		obs_leave_graphics();
+		if (active) {
+			const char *status = fallback ? "GameCapture.GameTime.Restart"
+						      : timed ? "GameCapture.GameTime.Active" : "GameCapture.GameTime.Sequential";
+			p = obs_properties_add_text(ppts, "game_time_status", obs_module_text(status), OBS_TEXT_INFO);
+			if (fallback)
+				obs_property_text_set_info_type(p, OBS_TEXT_INFO_WARNING);
+		}
+	}
 	obs_properties_add_bool(ppts, SETTING_PIXEL_PROBE, obs_module_text("GameCapture.PixelProbe"));
 
 	obs_properties_add_bool(ppts, SETTING_CURSOR, TEXT_CAPTURE_CURSOR);

@@ -6,6 +6,13 @@
 /* Four slots leave room for one frame of lead and a late tick. */
 #define PACING_SLOTS 4
 #define PACING_MAGIC 0x50414332u
+#define PACING_TIME_MAGIC 0x50414335u
+
+struct pacing_stamp {
+	uint64_t ns;
+	uint32_t sequence;
+	uint32_t reserved;
+};
 
 /* Zero is reserved for the first acquisition of a new DXGI resource.
  * Widen before adding so UINT32_MAX and sequence zero stay distinct. */
@@ -27,6 +34,11 @@ struct pacing_cursor {
 	uint32_t rescued;
 	uint32_t read_timeouts;
 	bool pending_retry;
+	bool timed;
+	uint32_t clock_holds;
+	uint32_t clock_skips;
+	uint64_t last_present;
+	uint64_t age_ns;
 };
 
 /* Sequence zero is valid after wrap. Consume in order while there is
@@ -62,6 +74,7 @@ static inline void pacing_record(struct pacing_cursor *cursor, uint32_t latest, 
  * can discard the second present. Allow a single shorter interval only
  * after a long one. Never accumulate credit across a pause. */
 struct pacing_gate {
+	uint64_t present_ns;
 	uint64_t last;
 	bool catchup;
 };

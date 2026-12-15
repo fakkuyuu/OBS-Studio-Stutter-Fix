@@ -196,10 +196,25 @@ static inline bool paced_capture_ready(struct paced_shtex *ring, struct pacing_g
 {
 	if (!capture_active())
 		return false;
-	if (!ring || global_hook_info->reserved[1] != PACING_MAGIC ||
-	    !InterlockedCompareExchange(&ring->enabled, 0, 0))
+	if (!ring || !InterlockedCompareExchange(&ring->enabled, 0, 0))
 		return capture_ready();
-	return pacing_gate_ready(gate, os_gettime_ns(), global_hook_info->frame_interval);
+	/* QPC is shared with OBS. Sample at game Present, before submitting
+	 * any capture work, not at fence retirement or OBS polling time. */
+	gate->present_ns = os_gettime_ns();
+	if (global_hook_info->reserved[1] != PACING_MAGIC)
+		return capture_ready();
+	return pacing_gate_ready(gate, gate->present_ns, global_hook_info->frame_interval);
+}
+
+/* Called with the slot locked, after a successful copy submission. */
+static inline void paced_stamp(struct paced_shtex *ring, uint32_t sequence, uint64_t ns)
+{
+	if (ring->magic == PACING_TIME_MAGIC) {
+		struct timed_shtex *timed = (struct timed_shtex *)ring;
+		struct pacing_stamp *stamp = &timed->stamp[sequence % PACING_SLOTS];
+		stamp->ns = ns;
+		stamp->sequence = sequence;
+	}
 }
 
 static inline bool capture_stopped(void)

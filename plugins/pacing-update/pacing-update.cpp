@@ -153,15 +153,15 @@ void query(bool manual, int download = 0)
 		if (build <= current) {
 			available();
 			if (manual)
-				tell(trP("更新はありません。現在の実験版は R4.%1 です。", "No updates available. Current build: R4.%1.").arg(current));
+				tell(trP("更新はありません。現在の実験版は R5.%1 です。", "No updates available. Current build: R5.%1.").arg(current));
 			return;
 		}
 		if (!manual && (!autoAction || !autoAction->isChecked() || active() || !window->isVisible())) {
 			available();
 			return;
 		}
-		const QString question = trP("実験版 R4.%1 → R4.%2\n%3\n\nnightly.link 経由で差分を取得し、GitHub の SHA-256 と照合します。OBS を再起動して更新しますか？",
-			"Pacing R4.%1 → R4.%2\n%3\n\nDownload the patch via nightly.link, verify its GitHub SHA-256 and restart OBS?").arg(current).arg(build).arg(info.value("note").toString().left(300));
+		const QString question = trP("実験版 R5.%1 → R5.%2\n%3\n\nnightly.link 経由で差分を取得し、GitHub の SHA-256 と照合します。OBS を再起動して更新しますか？",
+			"Pacing R5.%1 → R5.%2\n%3\n\nDownload the patch via nightly.link, verify its GitHub SHA-256 and restart OBS?").arg(current).arg(build).arg(info.value("note").toString().left(300));
 		if (!active() && confirm(question)) {
 			query(true, build);
 		} else {
@@ -269,7 +269,7 @@ void eventCallback(enum obs_frontend_event event, void *)
 	if (launch)
 		QObject::connect(launch, &QAction::triggered, lifetime.data(), launchVulkan);
 	upstream->setVisible(false);
-	checkAction = new QAction(trP("更新を確認（実験版 R4.%1）", "Check for Updates (Pacing R4.%1)").arg(current), lifetime);
+	checkAction = new QAction(trP("更新を確認（実験版 R5.%1）", "Check for Updates (Pacing R5.%1)").arg(current), lifetime);
 	undoAction = new QAction(trP("実験版を前の状態に戻す…", "Restore Previous Pacing Build…"), lifetime);
 	menu->insertAction(upstream, checkAction);
 	menu->insertAction(upstream, undoAction);
@@ -281,7 +281,7 @@ void eventCallback(enum obs_frontend_event event, void *)
 			finishUpdate("restore", "backup");
 		}
 	});
-	blog(LOG_INFO, "[Pacing] R4.%d portable updater ready", current);
+	blog(LOG_INFO, "[Pacing] R5.%d portable updater ready", current);
 	auto *cfg = obs_frontend_get_app_config();
 	autoAction = new QAction(trP("起動時に実験版の更新を確認", "Check for Pacing Updates on Startup"), lifetime);
 	autoAction->setCheckable(true);

@@ -9,6 +9,10 @@ struct paced_shtex {
 	volatile LONG busy[PACING_SLOTS], latest, ready, sync_failed;
 	uint32_t handles[PACING_SLOTS];
 };
+struct timed_shtex {
+	struct paced_shtex base;
+	struct pacing_stamp stamp[PACING_SLOTS];
+};
 struct game_capture {
 	struct paced_shtex *data;
 	struct pacing_cursor pacing;
@@ -56,7 +60,8 @@ static void gs_flush(void) {}
 static void log_pacing(struct game_capture *gc) { (void)gc; }
 static uint64_t obs_get_video_frame_time(void) { return tick; }
 static uint64_t os_gettime_ns(void) { return now; }
-static uint64_t obs_get_frame_interval_ns(void) { return 16666667; }
+static uint64_t interval = 16666667;
+static uint64_t obs_get_frame_interval_ns(void) { return interval; }
 static void YieldProcessor(void)
 {
 	now += 125;
@@ -152,6 +157,82 @@ static void check_keyed(void)
 	puts("DX11 keyed sync: rejected 3600 stale slots, recovered in order across wrap, failed closed on error");
 }
 
+/* Feed the production reader the Present timestamps of an independent
+ * source. No frame numbers are inferred from OBS or from the output FPS. */
+static void check_clock(unsigned fps, unsigned output_fps, unsigned jitter, unsigned minimum, unsigned maximum)
+{
+	struct timed_shtex t = {0};
+	uint32_t slots[4] = {0}, out = 0;
+	struct game_capture gc = {.data = &t.base, .texture = &out, .pacing = {.timed = true},
+				  .paced_inputs = {slots, slots + 1, slots + 2, slots + 3}};
+	ring = (struct paced_shtex){0};
+	uint32_t seq = UINT32_MAX - 90;
+	const uint64_t start = 60000000000ULL;
+	uint64_t present = start;
+	interval = 1000000000000ULL / output_fps;
+	const uint64_t period = 1000000000000ULL / fps;
+	const unsigned ticks = 18000;
+	for (unsigned n = 0; n <= ticks; ++n) {
+		tick = now = start + (n + 5ULL) * interval;
+		while (present <= tick) {
+			const uint32_t slot = ++seq % PACING_SLOTS;
+			slots[slot] = seq;
+			t.stamp[slot] = (struct pacing_stamp){.ns = present, .sequence = seq};
+			t.base.latest = (LONG)seq;
+			t.base.ready = 1;
+			present += period;
+			if (jitter)
+				present = (seq & 1) ? present + jitter : present - jitter;
+		}
+		const uint32_t previous = out;
+		const uint64_t last = gc.pacing.last_present;
+		copy_paced_texture(&gc);
+		if (gc.pacing.pending_retry)
+			retry_paced_texture(&gc);
+		assert(gc.pacing.started && gc.pacing.last_present >= last);
+		assert(tick - gc.pacing.last_present < 4 * interval);
+		if (n) {
+			assert(out - previous <= 2);
+			if (fps == 120000)
+				assert(out - previous == 2);
+		}
+	}
+	const struct pacing_cursor *p = &gc.pacing;
+	printf("R5 %u -> %u mHz: %u intervals, %u repeats, %u skips, %u intentional holds\n", fps,
+	       output_fps, p->ticks, p->repeats, p->skips, p->clock_holds);
+	assert(p->ticks == ticks && p->skips == p->clock_skips);
+	assert(p->repeats + p->skips >= minimum && p->repeats + p->skips <= maximum);
+	if (fps > output_fps)
+		assert(!p->repeats);
+	if (fps < output_fps)
+		assert(!p->skips);
+}
+
+static void check_clock_edges(void)
+{
+	struct timed_shtex t = {0};
+	struct pacing_cursor p = {.started = true, .shown = 8, .last_present = 100000000};
+	const uint64_t step = 16666667;
+	t.stamp[1] = (struct pacing_stamp){.sequence = 9, .ns = p.last_present + step};
+	struct pacing_pick pick = {0};
+	assert(!pick_game_frame(&t, &p, 9, p.last_present + step, step, &pick) && pick.hold);
+	pick = (struct pacing_pick){0};
+	t.base.busy[1] = 1;
+	assert(!pick_game_frame(&t, &p, 9, p.last_present + 2 * step, step, &pick));
+	assert(t.base.busy[1]);
+	t.base.busy[1] = 0;
+	t.stamp[1].sequence = 5;
+	assert(!pick_game_frame(&t, &p, 9, p.last_present + 2 * step, step, &pick));
+	t.stamp[1].sequence = 9;
+	t.stamp[1].ns = p.last_present - 1;
+	assert(!pick_game_frame(&t, &p, 9, p.last_present + 2 * step, step, &pick));
+	/* A pause must not drain the stale backlog after resume. */
+	t.stamp[1].ns = p.last_present + step;
+	t.stamp[2] = (struct pacing_stamp){.sequence = 10, .ns = 5000000000ULL};
+	assert(pick_game_frame(&t, &p, 10, 5000000000ULL + step, step, &pick));
+	assert(pick.seq == 10 && !t.base.busy[2]);
+}
+
 static void check_gate(void)
 {
 	struct pacing_gate g = {0};
@@ -211,6 +292,14 @@ int main(void)
 	check_pixel_pacing();
 	check_retry();
 	check_keyed();
+	check_clock_edges();
+	check_clock(60000, 60000, 2000000, 0, 0);
+	check_clock(59940, 59940, 2000000, 0, 0);
+	check_clock(60000, 60000, 6000000, 0, 0);
+	check_clock(60000, 59940, 2000000, 17, 19);
+	check_clock(59940, 60000, 2000000, 17, 19);
+	check_clock(120000, 60000, 0, 18000, 18000);
+	check_clock(30000, 60000, 0, 8999, 9001);
 	check_gate();
 	struct pacing_cursor p = {0};
 	uint32_t latest = UINT32_MAX - 500;

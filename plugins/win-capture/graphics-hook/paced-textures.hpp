@@ -105,6 +105,7 @@ struct paced_textures {
 			}
 			key[slot] = pacing_key(next);
 		}
+		paced_stamp(ring, next, gate.present_ns);
 		sequence = next;
 		InterlockedExchange(&ring->latest, (LONG)sequence);
 		InterlockedExchange(&ring->busy[slot], 0);

@@ -1176,8 +1176,11 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
 		slot->layout_initialized = true;
 		queue_data->frame_index = (frame_index + 1) % queue_data->frame_count;
 	}
-	if (paced)
+	if (paced) {
+		if (res == VK_SUCCESS)
+			paced_stamp(pacing->ring, pacing->submitted + 1, pacing->gate.present_ns);
 		vk_pacing_finish(pacing, target, fence, res == VK_SUCCESS);
+	}
 }
 
 static inline bool valid_rect(struct vk_swap_data *swap)
