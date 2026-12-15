@@ -115,8 +115,44 @@ static void check_gate(void)
 	puts("Rate guard: 27 ms + 6 ms catch-up accepted, sustained 1000 fps limited to 120");
 }
 
+#include "../../plugins/win-capture/pixel-pacing.h"
+
+static void check_pixel_pacing(void)
+{
+	struct pixel_sample dark = {0}, lit = {0};
+	memset(&lit, 240, sizeof(lit));
+	assert(pixel_motion(&dark, &lit, 4, true) == 1000);
+	assert(pixel_motion(&dark, &lit, 8, false) == 1000);
+	assert(pixel_motion(&lit, &lit, 4, true) == 0);
+	memset(&lit, 5, sizeof(lit));
+	lit.data[0][3] = 255;
+	assert(pixel_motion(&dark, &lit, 4, true) == 0);
+
+	/* Motion, hold, motion, hold while the sequence advances every tick. */
+	assert(pixel_stopped(732, 9) && pixel_stopped(759, 31));
+	assert(!pixel_stopped(750, 80) && !pixel_stopped(30, 0));
+	struct pixel_history h = {0};
+	assert(!pixel_edge(&h, 100, 200, 0, 0));
+	assert(!pixel_edge(&h, 101, 201, 700, 800));
+	assert(pixel_edge(&h, 102, 202, 0, 0) == (HOLD_GAME | HOLD_PROGRAM));
+	assert(!pixel_edge(&h, 103, 203, 800, 700));
+	assert(pixel_edge(&h, 104, 204, 1, 2) == (HOLD_GAME | HOLD_PROGRAM));
+	assert(!pixel_edge(&h, 105, 205, 0, 0));
+	assert(!pixel_edge(&h, 106, 206, 500, 500));
+	assert(pixel_edge(&h, 107, 207, 500, 0) == HOLD_PROGRAM);
+	assert(pixel_edge(&h, 108, 208, 0, 500) == HOLD_GAME);
+	assert(!pixel_edge(&h, 110, 210, 600, 600));
+	assert(!pixel_edge(&h, 111, 211, 0, 0));
+	h.valid = false;
+	assert(!pixel_edge(&h, UINT32_MAX - 1, 1, 0, 0));
+	assert(!pixel_edge(&h, UINT32_MAX, 2, 800, 800));
+	assert(pixel_edge(&h, 0, 3, 0, 0) == (HOLD_GAME | HOLD_PROGRAM));
+	puts("Pixel pacing: two holds, independent stages, pause, gap and wrap passed");
+}
+
 int main(void)
 {
+	check_pixel_pacing();
 	check_retry();
 	check_gate();
 	struct pacing_cursor p = {0};

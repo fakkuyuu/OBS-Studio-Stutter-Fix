@@ -36,6 +36,7 @@
 #define SETTING_CURSOR               "capture_cursor"
 #define SETTING_TRANSPARENCY         "allow_transparency"
 #define SETTING_PREMULTIPLIED_ALPHA  "premultiplied_alpha"
+#define SETTING_PIXEL_PROBE          "pixel_probe"
 #define SETTING_FRAME_PACING         "frame_pacing"
 #define SETTING_LIMIT_FRAMERATE      "limit_framerate"
 #define SETTING_CAPTURE_OVERLAYS     "capture_overlays"
@@ -108,6 +109,7 @@ struct game_capture_config {
 	bool allow_transparency;
 	bool premultiplied_alpha;
 	bool frame_pacing;
+	bool pixel_probe;
 	bool limit_framerate;
 	bool capture_overlays;
 	bool anticheat_hook;
@@ -162,6 +164,7 @@ struct game_capture {
 	ipc_pipe_server_t pipe;
 	gs_texture_t *paced_inputs[PACING_SLOTS];
 	struct pacing_cursor pacing;
+	struct pixel_probe *probe;
 	uint32_t map_bytes;
 	gs_texture_t *texture;
 	gs_texture_t *extra_texture;
@@ -314,17 +317,30 @@ static inline float hook_rate_to_float(enum hook_rate rate)
 	}
 }
 
+#include "pixel-probe.h"
+
 static void log_pacing(struct game_capture *gc)
 {
 	const struct pacing_cursor *p = &gc->pacing;
 	if (p->ticks)
 		info("Frame pacing R1: ticks=%u latest-only(repeat=%u skip=%u) buffered(repeat=%u skip=%u) late_saved=%u",
 		     p->ticks, p->latest_repeats, p->latest_skips, p->repeats, p->skips, p->rescued);
+	struct pixel_probe *probe = gc->probe;
+	if (probe && probe->device) {
+		info("Pixel pacing R4: samples=%u missed=%u game_holds=%u program_holds=%u both=%u",
+		     probe->samples, probe->missed, probe->game_holds, probe->program_holds, probe->both);
+		probe->logged = 0;
+	}
 }
 
 static void release_pacing(struct game_capture *gc)
 {
 	log_pacing(gc);
+	if (gc->probe) {
+		probe_clear(gc->probe);
+		bfree(gc->probe);
+		gc->probe = NULL;
+	}
 	memset(&gc->pacing, 0, sizeof(gc->pacing));
 	for (size_t i = 0; i < PACING_SLOTS; ++i) {
 		gs_texture_destroy(gc->paced_inputs[i]);
@@ -412,6 +428,7 @@ static inline void free_config(struct game_capture_config *config)
 static void game_capture_destroy(void *data)
 {
 	struct game_capture *gc = data;
+	obs_remove_main_rendered_callback(probe_rendered, gc);
 	stop_capture(gc);
 
 	if (gc->audio_source)
@@ -465,6 +482,7 @@ static inline void get_config(struct game_capture_config *cfg, obs_data_t *setti
 	cfg->cursor = obs_data_get_bool(settings, SETTING_CURSOR);
 	cfg->allow_transparency = obs_data_get_bool(settings, SETTING_TRANSPARENCY);
 	cfg->premultiplied_alpha = obs_data_get_bool(settings, SETTING_PREMULTIPLIED_ALPHA);
+	cfg->pixel_probe = obs_data_get_bool(settings, SETTING_PIXEL_PROBE);
 	cfg->frame_pacing = obs_data_get_bool(settings, SETTING_FRAME_PACING);
 	cfg->limit_framerate = obs_data_get_bool(settings, SETTING_LIMIT_FRAMERATE);
 	cfg->capture_overlays = obs_data_get_bool(settings, SETTING_CAPTURE_OVERLAYS);
@@ -495,7 +513,8 @@ static inline bool capture_needs_reset(struct game_capture_config *cfg1, struct 
 	} else if (cfg1->force_shmem != cfg2->force_shmem) {
 		return true;
 
-	} else if (cfg1->limit_framerate != cfg2->limit_framerate || cfg1->frame_pacing != cfg2->frame_pacing) {
+	} else if (cfg1->limit_framerate != cfg2->limit_framerate || cfg1->frame_pacing != cfg2->frame_pacing ||
+		   (cfg1->frame_pacing && cfg1->pixel_probe != cfg2->pixel_probe)) {
 		return true;
 
 	} else if (cfg1->capture_overlays != cfg2->capture_overlays) {
@@ -646,6 +665,7 @@ static void *game_capture_create(obs_data_t *settings, obs_source_t *source)
 	signal_handler_connect(sh, "rename", rename_audio_source, &gc->audio_source);
 
 	game_capture_update(gc, settings);
+	obs_add_main_rendered_callback(probe_rendered, gc);
 	return gc;
 }
 
@@ -1663,6 +1683,8 @@ static bool init_pacing(struct game_capture *gc)
 	gc->paced_inputs[0] = first;
 	gc->texture = snapshot;
 	gc->copy_texture = copy_paced_texture;
+	if (gc->config.pixel_probe && gs_get_device_type() == GS_DEVICE_DIRECT3D_11)
+		gc->probe = bzalloc(sizeof(*gc->probe));
 	InterlockedExchange(&ring->enabled, 1);
 	info("Frame pacing R1: active (4 shared textures, one-frame target)");
 	return true;
@@ -1964,6 +1986,8 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 
 	if (gc->pacing.pending_retry)
 		retry_paced_texture(gc);
+	if (gc->probe)
+		gc->probe->rendered = obs_get_video_frame_time();
 
 	const bool allow_transparency = gc->config.allow_transparency;
 	gs_effect_t *const effect = obs_get_base_effect(allow_transparency ? OBS_EFFECT_DEFAULT : OBS_EFFECT_OPAQUE);
@@ -2193,6 +2217,7 @@ static void game_capture_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, SETTING_CURSOR, true);
 	obs_data_set_default_bool(settings, SETTING_TRANSPARENCY, false);
 	obs_data_set_default_bool(settings, SETTING_PREMULTIPLIED_ALPHA, false);
+	obs_data_set_default_bool(settings, SETTING_PIXEL_PROBE, true);
 	obs_data_set_default_bool(settings, SETTING_LIMIT_FRAMERATE, false);
 	obs_data_set_default_bool(settings, SETTING_CAPTURE_OVERLAYS, false);
 	obs_data_set_default_bool(settings, SETTING_ANTI_CHEAT_HOOK, true);
@@ -2352,6 +2377,7 @@ static obs_properties_t *game_capture_properties(void *data)
 
 	obs_properties_add_bool(ppts, SETTING_LIMIT_FRAMERATE, TEXT_LIMIT_FRAMERATE);
 	obs_properties_add_bool(ppts, SETTING_FRAME_PACING, obs_module_text("GameCapture.FramePacing"));
+	obs_properties_add_bool(ppts, SETTING_PIXEL_PROBE, obs_module_text("GameCapture.PixelProbe"));
 
 	obs_properties_add_bool(ppts, SETTING_CURSOR, TEXT_CAPTURE_CURSOR);
 
