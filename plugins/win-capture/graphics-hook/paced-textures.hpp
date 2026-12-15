@@ -5,13 +5,22 @@
 /* The original texture belongs to the caller. The additional textures
  * are used only after OBS confirms that it opened the entire ring. */
 struct paced_textures {
-	ID3D11Texture2D *extra[PACING_SLOTS - 1];
+	ID3D11Texture2D *extra[PACING_SLOTS];
+	IDXGIKeyedMutex *mutex[PACING_SLOTS];
+	uint64_t key[PACING_SLOTS];
 	paced_shtex *ring;
 	uint32_t sequence;
 	pacing_gate gate;
 
 	void release()
 	{
+		for (auto &lock : mutex) {
+			if (lock)
+				lock->Release();
+			lock = nullptr;
+		}
+		for (auto &value : key)
+			value = 0;
 		for (auto &tex : extra) {
 			if (tex)
 				tex->Release();
@@ -23,16 +32,20 @@ struct paced_textures {
 	}
 
 	bool init(shtex_data **info, HWND window, ID3D11Device *device, ID3D11Texture2D *first, HANDLE handle,
-		  DXGI_FORMAT format)
+		  DXGI_FORMAT format, bool keyed = false)
 	{
 		D3D11_TEXTURE2D_DESC desc;
 		first->GetDesc(&desc);
 		bool requested = global_hook_info->reserved[0] == PACING_MAGIC;
-		uint32_t handles[PACING_SLOTS - 1] = {};
-		for (uint32_t i = 0; requested && i < PACING_SLOTS - 1; ++i) {
+		/* Preserve an unkeyed fallback until OBS opens every shared slot. */
+		if (keyed)
+			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+		uint32_t handles[PACING_SLOTS] = {};
+		for (uint32_t i = keyed ? 0 : 1; requested && i < PACING_SLOTS; ++i) {
 			IDXGIResource *resource = nullptr;
 			HANDLE shared = nullptr;
 			if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &extra[i])) &&
+			    (!keyed || SUCCEEDED(extra[i]->QueryInterface(IID_PPV_ARGS(&mutex[i])))) &&
 			    SUCCEEDED(extra[i]->QueryInterface(IID_PPV_ARGS(&resource)))) {
 				const HRESULT hr = resource->GetSharedHandle(&shared);
 				resource->Release();
@@ -61,16 +74,40 @@ struct paced_textures {
 		if (!buffered)
 			return first;
 		const uint32_t slot = (sequence + 1) % PACING_SLOTS;
-		if (InterlockedCompareExchange(&ring->busy[slot], 1, 0))
+		if (InterlockedCompareExchange(&ring->sync_failed, 0, 0) ||
+		    InterlockedCompareExchange(&ring->busy[slot], 1, 0))
 			return nullptr;
-		return slot ? extra[slot - 1] : first;
+		if (mutex[slot]) {
+			/* CPU ownership alone does not order work on two GPU contexts.
+			 * Reclaim with the last published key even if OBS skipped this frame. */
+			const HRESULT hr = mutex[slot]->AcquireSync(key[slot], 0);
+			if (hr != S_OK) {
+				if (hr == WAIT_TIMEOUT)
+					InterlockedIncrement(&ring->write_timeouts);
+				else
+					InterlockedExchange(&ring->sync_failed, 1);
+				InterlockedExchange(&ring->busy[slot], 0);
+				return nullptr;
+			}
+		}
+		return extra[slot] ? extra[slot] : first;
 	}
 
 	void publish()
 	{
-		++sequence;
+		const uint32_t next = sequence + 1;
+		const uint32_t slot = next % PACING_SLOTS;
+		if (mutex[slot]) {
+			if (mutex[slot]->ReleaseSync(pacing_key(next)) != S_OK) {
+				InterlockedExchange(&ring->sync_failed, 1);
+				InterlockedExchange(&ring->busy[slot], 0);
+				return;
+			}
+			key[slot] = pacing_key(next);
+		}
+		sequence = next;
 		InterlockedExchange(&ring->latest, (LONG)sequence);
-		InterlockedExchange(&ring->busy[sequence % PACING_SLOTS], 0);
+		InterlockedExchange(&ring->busy[slot], 0);
 		if (sequence == 2)
 			InterlockedExchange(&ring->ready, 1);
 	}

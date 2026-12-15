@@ -82,7 +82,11 @@ struct shtex_data {
 struct paced_shtex {
 	struct shtex_data base;
 	uint32_t magic;
-	uint32_t handles[PACING_SLOTS - 1];
+	/* A separate slot zero selects the keyed D3D11 ring. Otherwise
+	 * slot zero aliases the ordinary texture, as on Vulkan and D3D12. */
+	uint32_t handles[PACING_SLOTS];
+	volatile LONG write_timeouts;
+	volatile LONG sync_failed;
 	volatile LONG enabled;
 	volatile LONG latest;
 	volatile LONG ready;

@@ -5,7 +5,14 @@
 
 /* Four slots leave room for one frame of lead and a late tick. */
 #define PACING_SLOTS 4
-#define PACING_MAGIC 0x50414331u
+#define PACING_MAGIC 0x50414332u
+
+/* Zero is reserved for the first acquisition of a new DXGI resource.
+ * Widen before adding so UINT32_MAX and sequence zero stay distinct. */
+static inline uint64_t pacing_key(uint32_t sequence)
+{
+	return (uint64_t)sequence + 1;
+}
 
 struct pacing_cursor {
 	uint32_t previous;
@@ -18,6 +25,7 @@ struct pacing_cursor {
 	uint32_t skips;
 	uint32_t early;
 	uint32_t rescued;
+	uint32_t read_timeouts;
 	bool pending_retry;
 };
 

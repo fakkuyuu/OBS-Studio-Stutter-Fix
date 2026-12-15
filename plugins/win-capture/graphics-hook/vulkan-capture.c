@@ -874,7 +874,7 @@ static bool vk_shtex_init(struct vk_data *data, HWND window, struct vk_swap_data
 	/* Keep slot zero usable by the normal path if any additional D3D11
 	 * resource or Vulkan import fails, or OBS cannot open all four. */
 	bool paced = global_hook_info->reserved[0] == PACING_MAGIC;
-	uint32_t handles[PACING_SLOTS - 1] = {0};
+	uint32_t handles[PACING_SLOTS] = {0};
 	for (uint32_t i = 1; paced && i < PACING_SLOTS; i++) {
 		struct vk_shared_slot *slot = &swap->slots[i];
 		if (!vk_shtex_init_d3d11_tex(data, swap, slot) || !vk_shtex_init_vulkan_tex(data, swap, slot)) {
@@ -884,7 +884,7 @@ static bool vk_shtex_init(struct vk_data *data, HWND window, struct vk_swap_data
 			paced = false;
 			break;
 		}
-		handles[i - 1] = HandleToULong(slot->handle);
+		handles[i] = HandleToULong(slot->handle);
 	}
 
 	data->cur_swap = swap;

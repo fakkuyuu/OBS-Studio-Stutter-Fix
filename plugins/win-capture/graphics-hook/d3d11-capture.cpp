@@ -207,7 +207,7 @@ static bool d3d11_shtex_init(HWND window)
 		hlog("d3d11_shtex_init: failed to create texture");
 		return false;
 	}
-	if (!pacing.init(&data.shtex_info, window, data.device, data.texture, data.handle, data.format)) {
+	if (!pacing.init(&data.shtex_info, window, data.device, data.texture, data.handle, data.format, true)) {
 		return false;
 	}
 

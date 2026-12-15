@@ -15,10 +15,24 @@ static bool try_paced_copy(struct game_capture *gc, uint32_t latest)
 		return false;
 
 	const uint32_t now = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
-	const bool valid = now - next < PACING_SLOTS;
+	bool valid = now - next < PACING_SLOTS && !InterlockedCompareExchange(&ring->sync_failed, 0, 0);
+	const bool keyed = ring->handles[0] != 0;
+	if (valid && keyed) {
+		const int result = gs_texture_acquire_sync(gc->paced_inputs[slot], pacing_key(next), 0);
+		if (result == ETIMEDOUT)
+			p->read_timeouts++;
+		else if (result)
+			InterlockedExchange(&ring->sync_failed, 1);
+		valid = result == 0;
+	}
 	if (valid) {
 		gs_copy_texture(gc->texture, gc->paced_inputs[slot]);
 		gs_flush();
+		/* Return the same key. The producer alone advances the generation. */
+		if (keyed && gs_texture_release_sync(gc->paced_inputs[slot], pacing_key(next))) {
+			InterlockedExchange(&ring->sync_failed, 1);
+			valid = false;
+		}
 	}
 	InterlockedExchange(&ring->busy[slot], 0);
 	if (valid)

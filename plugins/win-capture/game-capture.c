@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <errno.h>
 #include <obs-module.h>
 #include <obs-hotkey.h>
 #include <util/dstr.h>
@@ -325,6 +326,12 @@ static void log_pacing(struct game_capture *gc)
 	if (p->ticks)
 		info("Frame pacing R1: ticks=%u latest-only(repeat=%u skip=%u) buffered(repeat=%u skip=%u) late_saved=%u",
 		     p->ticks, p->latest_repeats, p->latest_skips, p->repeats, p->skips, p->rescued);
+	if (gc->paced_inputs[0] && gc->data) {
+		struct paced_shtex *ring = gc->data;
+		if (ring->handles[0])
+			info("DX11 pacing: read_timeouts=%u write_timeouts=%ld", p->read_timeouts,
+			     InterlockedCompareExchange(&ring->write_timeouts, 0, 0));
+	}
 	struct pixel_probe *probe = gc->probe;
 	if (probe && probe->device) {
 		info("Pixel pacing R4: samples=%u missed=%u game_holds=%u program_holds=%u both=%u",
@@ -1666,8 +1673,9 @@ static bool init_pacing(struct game_capture *gc)
 	const uint32_t width = gs_texture_get_width(first);
 	const uint32_t height = gs_texture_get_height(first);
 	const enum gs_color_format format = gs_texture_get_color_format(first);
-	for (size_t i = 1; i < PACING_SLOTS; ++i) {
-		gs_texture_t *tex = gs_texture_open_shared(ring->handles[i - 1]);
+	const bool keyed = ring->handles[0] != 0;
+	for (size_t i = keyed ? 0 : 1; i < PACING_SLOTS; ++i) {
+		gs_texture_t *tex = gs_texture_open_shared(ring->handles[i]);
 		gc->paced_inputs[i] = tex;
 		if (!tex || gs_texture_get_width(tex) != width || gs_texture_get_height(tex) != height ||
 		    gs_texture_get_color_format(tex) != format) {
@@ -1680,13 +1688,17 @@ static bool init_pacing(struct game_capture *gc)
 		release_pacing(gc);
 		return false;
 	}
-	gc->paced_inputs[0] = first;
+	if (keyed)
+		gs_texture_destroy(first);
+	else
+		gc->paced_inputs[0] = first;
 	gc->texture = snapshot;
 	gc->copy_texture = copy_paced_texture;
 	if (gc->config.pixel_probe && gs_get_device_type() == GS_DEVICE_DIRECT3D_11)
 		gc->probe = bzalloc(sizeof(*gc->probe));
 	InterlockedExchange(&ring->enabled, 1);
-	info("Frame pacing R1: active (4 shared textures, one-frame target)");
+	info("Frame pacing R1: active (4 shared textures, one-frame target, %s)",
+	     keyed ? "DX11 keyed sync" : "standard ring");
 	return true;
 }
 
@@ -1919,7 +1931,15 @@ static void game_capture_tick(void *data, float seconds)
 			if (gc->copy_texture) {
 				obs_enter_graphics();
 				gc->copy_texture(gc);
+				struct paced_shtex *ring = gc->data;
+				const bool failed = gc->paced_inputs[0] && ring &&
+						    InterlockedCompareExchange(&ring->sync_failed, 0, 0);
 				obs_leave_graphics();
+				if (failed) {
+					warn("DX11 pacing: shared texture synchronization failed, restarting capture");
+					stop_capture(gc);
+					return;
+				}
 			}
 
 			if (gc->config.cursor) {

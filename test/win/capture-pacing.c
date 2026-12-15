@@ -1,11 +1,13 @@
 #include "../../shared/obs-hook-config/capture-pacing.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 
 /* Run the real reader with deterministic clocks and simulated textures. */
 typedef int32_t LONG;
 struct paced_shtex {
-	volatile LONG busy[PACING_SLOTS], latest, ready;
+	volatile LONG busy[PACING_SLOTS], latest, ready, sync_failed;
+	uint32_t handles[PACING_SLOTS];
 };
 struct game_capture {
 	struct paced_shtex *data;
@@ -25,8 +27,28 @@ static LONG InterlockedCompareExchange(volatile LONG *v, LONG value, LONG expect
 {
 	return *v == expected ? InterlockedExchange(v, value) : *v;
 }
+static uint64_t available_key, acquired_key;
+static int sync_error;
+static int gs_texture_acquire_sync(uint32_t *tex, uint64_t key, uint32_t wait)
+{
+	assert(tex && !wait && !acquired_key && key);
+	if (sync_error)
+		return sync_error;
+	if (key != available_key)
+		return ETIMEDOUT;
+	acquired_key = key;
+	return 0;
+}
+static int gs_texture_release_sync(uint32_t *tex, uint64_t key)
+{
+	assert(tex && key == acquired_key);
+	acquired_key = 0;
+	return 0;
+}
 static void gs_copy_texture(uint32_t *dest, const uint32_t *src)
 {
+	if (ring.handles[0])
+		assert(acquired_key == pacing_key(*src));
 	copied++;
 	*dest = *src;
 }
@@ -96,6 +118,40 @@ static void check_retry(void)
 	puts("Late frame: recovered before draw and +300 us; pause, lock and wait budget passed");
 }
 
+static void check_keyed(void)
+{
+	uint32_t output = 0, slots[PACING_SLOTS] = {0};
+	struct game_capture gc = {.data = &ring, .texture = &output,
+				  .paced_inputs = {slots, slots + 1, slots + 2, slots + 3}};
+	ring = (struct paced_shtex){.ready = 1, .handles = {1}};
+	assert(pacing_key(UINT32_MAX) != pacing_key(0));
+	for (uint32_t n = 0; n < 3600; n++) {
+		const uint32_t seq = UINT32_MAX - 100 + n;
+		uint32_t *slot = &slots[seq % PACING_SLOTS];
+		ring.latest = (LONG)(seq + 1);
+		/* CPU metadata advances while the GPU still has the previous lap. */
+		*slot = seq - PACING_SLOTS;
+		available_key = pacing_key(*slot);
+		const unsigned before = copied;
+		const uint32_t last = output;
+		copy_paced_texture(&gc);
+		assert(output == last && copied == before && !acquired_key && !ring.sync_failed);
+		*slot = seq;
+		available_key = pacing_key(seq);
+		if (gc.pacing.pending_retry)
+			retry_paced_texture(&gc);
+		else
+			copy_paced_texture(&gc);
+		assert(copied == before + 1 && output == seq && !acquired_key && !ring.busy[seq % PACING_SLOTS]);
+	}
+	assert(gc.pacing.read_timeouts == 3600 && !gc.pacing.skips && !gc.pacing.repeats);
+	sync_error = -1;
+	const uint32_t last = output;
+	copy_paced_texture(&gc);
+	assert(ring.sync_failed && output == last && !acquired_key);
+	puts("DX11 keyed sync: rejected 3600 stale slots, recovered in order across wrap, failed closed on error");
+}
+
 static void check_gate(void)
 {
 	struct pacing_gate g = {0};
@@ -154,6 +210,7 @@ int main(void)
 {
 	check_pixel_pacing();
 	check_retry();
+	check_keyed();
 	check_gate();
 	struct pacing_cursor p = {0};
 	uint32_t latest = UINT32_MAX - 500;
