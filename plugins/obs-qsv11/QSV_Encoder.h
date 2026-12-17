@@ -102,6 +102,8 @@ typedef struct {
 	mfxU16 nMaxBitRate;
 	mfxU16 nCodecProfile;
 	mfxU16 nRateControl;
+	mfxU16 brcBufferSeconds;
+	bool extBRC;
 	mfxU16 nAccuracy;
 	mfxU16 nConvergence;
 	mfxU16 nQPI;

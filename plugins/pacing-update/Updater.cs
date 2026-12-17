@@ -21,7 +21,8 @@ static class Updater
     const long WorkflowId = 453437600;
     const string Branch = "experiment/game-capture-pacing";
     const string Api = "https://api.github.com/repos/fakkuyuu/obs-studio/actions/";
-    const string Name = "Pacing-33.0.3-x64";
+    const string Name = "Pacing-33.0.3-x64-QSV";
+    const string QsvBuild = "plugins/pacing-update/data/qsv-build.txt";
     const string Build = "plugins/pacing-update/data/build.txt";
     const string HostHash = "800924d5a9300ff6f0de227cd870bbac86790af5e93899d6740928e2013a359b";
     static readonly string[] Files = {
@@ -32,7 +33,10 @@ static class Updater
         "core/win-capture/data/locale/en-US.ini",
         "core/win-capture/data/locale/ja-JP.ini",
         "plugins/pacing-update/pacing-update.dll",
-        "PacingUpdate.exe", "disable_updater.txt", Build
+        "PacingUpdate.exe", "disable_updater.txt", Build,
+        "core/obs-qsv11/obs-qsv11.dll",
+        "core/obs-qsv11/data/locale/en-US.ini",
+        "core/obs-qsv11/data/locale/ja-JP.ini", QsvBuild
     };
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string Root = Environment.CurrentDirectory;
@@ -72,6 +76,13 @@ static class Updater
     }
 
     static int Installed() { return File.Exists(At(Build)) ? int.Parse(File.ReadAllText(At(Build)).Trim()) : 0; }
+
+    // R5.11 and older accept only the original ten files. The first update
+    // installs this helper. Only that intermediate state can add the same build's QSV files.
+    static bool NeedsQsv(int build)
+    {
+        return build > 0 && build == Installed() && !File.Exists(At(QsvBuild));
+    }
 
     static byte[] Get(string url, int limit, bool asset)
     {
@@ -139,10 +150,10 @@ static class Updater
                 Regex.IsMatch(fullName, @"^[\w.-]+/[\w.-]+$"), "Invalid build source.");
         int build = Convert.ToInt32(run["run_number"]);
         if (requested == 0) {
-            Print(new { build = build, note = (string)run["display_title"] });
+            Print(new { build = build, addQsv = NeedsQsv(build), note = (string)run["display_title"] });
             return;
         }
-        Require(build == requested && build > local, "Newer build available. Check again.");
+        Require(build == requested && (build > local || NeedsQsv(build)), "Newer build available. Check again.");
         long id = Convert.ToInt64(run["id"]);
         var results = Items("runs/" + id + "/artifacts", "artifacts").Cast<Dictionary<string,object>>();
         var item = results.Single(a => (string)a["name"] == Name && !(bool)a["expired"]);
@@ -185,6 +196,8 @@ static class Updater
             }
         }
         Require(backup ? Files.Take(6).All(files.ContainsKey) : files.Count == Files.Length, "Incomplete update.");
+        if (!backup)
+            Require(files[QsvBuild].SequenceEqual(files[Build]), "QSV build mismatch.");
         return files;
     }
 
@@ -201,7 +214,11 @@ static class Updater
     {
         foreach (var key in Files) {
             string target = At(key);
-            if (!files.ContainsKey(key)) { File.Delete(target); continue; }
+            // Backups made before QSV was tracked contain no QSV plugin.
+            if (!files.ContainsKey(key)) {
+                if (!key.StartsWith("core/obs-qsv11/", StringComparison.Ordinal)) File.Delete(target);
+                continue;
+            }
             byte[] data = files[key];
             bool exists = File.Exists(target);
             if (exists && File.ReadAllBytes(target).SequenceEqual(data)) continue;
@@ -219,7 +236,12 @@ static class Updater
     static void Install(Dictionary<string,byte[]> files)
     {
         VerifyRoot();
+        // Rollback requires the originals of all three QSV files.
+        Require(Files.Where(k => k.StartsWith("core/obs-qsv11/", StringComparison.Ordinal))
+                     .All(k => File.Exists(At(k))), "Missing original QSV files.");
+#if !SELFTEST
         Require(Process.GetProcessesByName("obs64").Length == 0, "OBS をすべて終了してください。");
+#endif
         Directory.CreateDirectory(State);
         using (var guard = new FileStream(Path.Combine(State, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) {
             string temp = Path.Combine(State, Guid.NewGuid().ToString("N") + ".zip");
@@ -268,7 +290,7 @@ static class Updater
             byte[] bytes = File.ReadAllBytes(path);
             Require(Hash(bytes) == digest, "Invalid update checksum.");
             var files = Unpack(bytes, false);
-            Require(Number(files) > Installed(), "Update is no longer newer.");
+            Require(Number(files) > Installed() || NeedsQsv(Number(files)), "Update is no longer newer.");
             Install(files);
             File.Delete(path);
         }
@@ -296,7 +318,7 @@ static class Updater
             input.CopyTo(data);
             var files = Unpack(data.ToArray(), false);
             int build = Number(files);
-            Require(build > Installed(), "同じか新しいバージョンが既に導入されています。");
+            Require(build > Installed() || NeedsQsv(build), "同じか新しいバージョンが既に導入されています。");
             string question = Root + "\n\n実験版 R5." + build + " を導入して起動しますか？\nこのフォルダーだけ、本家の更新確認を実験版用に切り替えます。\n設定とシーンは保持されます。";
             if (MessageBox.Show(question, "Pacing Update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             Install(files);
@@ -315,7 +337,8 @@ static class Updater
             File.WriteAllText(Obs, "host");
             File.WriteAllText(At("portable_mode.txt"), "");
             File.WriteAllText(At("settings"), "unchanged");
-            foreach (string key in Files.Take(6)) {
+            var original = Files.Take(6).Concat(Files.Where(k => k.StartsWith("core/obs-qsv11/", StringComparison.Ordinal))).ToArray();
+            foreach (string key in original) {
                 Directory.CreateDirectory(Path.GetDirectoryName(At(key)));
                 File.WriteAllText(At(key), "old");
             }
@@ -324,14 +347,18 @@ static class Updater
                 try { Install(next); } catch (IOException) { failed = true; } catch (UnauthorizedAccessException) { failed = true; }
             }
             Require(failed && File.ReadAllText(At(Files[0])) == "old" && Installed() == 0, "Failed update leaked changes");
+            Directory.CreateDirectory(Path.GetDirectoryName(At(Build)));
+            File.WriteAllBytes(At(Build), next[Build]);
+            Require(NeedsQsv(Number(next)), "Bridge update not detected.");
             Install(next);
+            Require(!NeedsQsv(Number(next)), "Repeated bridge update.");
             Require(Installed() == Number(next) && Files.All(f => File.ReadAllBytes(At(f)).SequenceEqual(next[f])), "Install failed");
             var backup = File.ReadAllBytes(Path.Combine(State, "previous.zip"));
             failed = false;
             try { Unpack(backup, false); } catch (InvalidDataException) { failed = true; }
             Require(failed, "Incomplete package accepted");
             Install(Unpack(backup, true));
-            Require(Files.Take(6).All(f => File.ReadAllText(At(f)) == "old") && Files.Skip(6).All(f => !File.Exists(At(f))), "Restore failed");
+            Require(original.All(f => File.ReadAllText(At(f)) == "old") && Files.Except(original).Where(f => f != Build).All(f => !File.Exists(At(f))) && NeedsQsv(Number(next)), "Restore failed");
             Require(File.ReadAllText(At("settings")) == "unchanged" && File.ReadAllText(Obs) == "host", "Unrelated files changed");
             Console.WriteLine("PASS: install, lock failure rollback, incomplete package rejection and restore");
             return 0;

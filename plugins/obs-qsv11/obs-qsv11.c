@@ -168,6 +168,11 @@ static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec
 	obs_data_set_default_string(settings, "profile", codec == QSV_CODEC_AVC ? "high" : "main");
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 
+	if (codec == QSV_CODEC_AVC && ver >= 2) {
+		obs_data_set_default_bool(settings, "pacing_extbrc", false);
+		obs_data_set_default_int(settings, "pacing_buffer_sec", 0);
+	}
+
 	obs_data_set_default_int(settings, "__ver", ver);
 
 	obs_data_set_default_int(settings, "cqp", 23);
@@ -314,6 +319,14 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 {
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 
+	const bool cbr = astrcmpi(rate_control, "CBR") == 0;
+	p = obs_properties_get(ppts, "pacing_extbrc");
+	if (p)
+		obs_property_set_visible(p, cbr);
+	p = obs_properties_get(ppts, "pacing_buffer_sec");
+	if (p)
+		obs_property_set_visible(p, cbr);
+
 	bool bVisible = astrcmpi(rate_control, "VBR") == 0;
 	p = obs_properties_get(ppts, "max_bitrate");
 	obs_property_set_visible(p, bVisible);
@@ -376,6 +389,18 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 
 	prop = obs_properties_add_int(props, "max_bitrate", TEXT_MAX_BITRATE, 50, 10000000, 50);
 	obs_property_int_set_suffix(prop, " Kbps");
+
+	if (codec == QSV_CODEC_AVC && ver >= 2) {
+		prop = obs_properties_add_bool(props, "pacing_extbrc", obs_module_text("Pacing.ExtBRC"));
+		obs_property_set_long_description(prop, obs_module_text("Pacing.ExtBRC.Help"));
+		prop = obs_properties_add_list(props, "pacing_buffer_sec", obs_module_text("Pacing.Buffer"),
+					       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(prop, obs_module_text("Pacing.Default"), 0);
+		obs_property_list_add_int(prop, "2 s", 2);
+		obs_property_list_add_int(prop, "3 s", 3);
+		obs_property_list_add_int(prop, "4 s", 4);
+		obs_property_set_long_description(prop, obs_module_text("Pacing.Buffer.Help"));
+	}
 
 	if (ver >= 2) {
 		obs_properties_add_int(props, "cqp", "CQP", 1, codec == QSV_CODEC_AV1 ? 63 : 51, 1);
@@ -591,6 +616,12 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 		obsqsv->params.nRateControl = MFX_RATECONTROL_CQP;
 	else if (astrcmpi(rate_control, "ICQ") == 0)
 		obsqsv->params.nRateControl = MFX_RATECONTROL_ICQ;
+
+	const bool pacing_cbr = obsqsv->codec == QSV_CODEC_AVC && ver >= 2 &&
+				obsqsv->params.nRateControl == MFX_RATECONTROL_CBR;
+	const long long seconds = obs_data_get_int(settings, "pacing_buffer_sec");
+	obsqsv->params.brcBufferSeconds = pacing_cbr && seconds >= 2 && seconds <= 4 ? (mfxU16)seconds : 0;
+	obsqsv->params.extBRC = pacing_cbr && obs_data_get_bool(settings, "pacing_extbrc");
 
 	obsqsv->params.nLADEPTH = (mfxU16)0;
 	if (astrcmpi(latency, "ultra-low") == 0) {

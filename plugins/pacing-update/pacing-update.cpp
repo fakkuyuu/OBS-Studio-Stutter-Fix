@@ -150,7 +150,8 @@ void query(bool manual, int download = 0)
 			finishUpdate("apply", info.value("digest").toString());
 			return;
 		}
-		if (build <= current) {
+		const bool addQsv = build == current && info.value("addQsv").toBool();
+		if (build < current || (build == current && !addQsv)) {
 			available();
 			if (manual)
 				tell(trP("更新はありません。現在の実験版は R5.%1 です。", "No updates available. Current build: R5.%1.").arg(current));
@@ -160,7 +161,10 @@ void query(bool manual, int download = 0)
 			available();
 			return;
 		}
-		const QString question = trP("実験版 R5.%1 → R5.%2\n%3\n\nnightly.link 経由で差分を取得し、GitHub の SHA-256 と照合します。OBS を再起動して更新しますか？",
+		const QString question = addQsv
+			? trP("更新の続きです。QSV プラグインを取得し、GitHub の SHA-256 と照合して OBS を再起動しますか？",
+			      "Complete this update by downloading the QSV plugin, verifying its GitHub SHA-256 and restarting OBS?")
+			: trP("実験版 R5.%1 → R5.%2\n%3\n\nnightly.link 経由で差分を取得し、GitHub の SHA-256 と照合します。OBS を再起動して更新しますか？",
 			"Pacing R5.%1 → R5.%2\n%3\n\nDownload the patch via nightly.link, verify its GitHub SHA-256 and restart OBS?").arg(current).arg(build).arg(info.value("note").toString().left(300));
 		if (!active() && confirm(question)) {
 			query(true, build);

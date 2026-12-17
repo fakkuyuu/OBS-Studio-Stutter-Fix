@@ -68,7 +68,7 @@ jobs:
           # Use a documented relative +1 for this fork; keep OBS's elevated scheduling path.
           cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DGPU_PRIORITY_VAL=1 -DENABLE_PACING_UPDATE=ON
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build_x64 --config RelWithDebInfo --target libobs-d3d11 win-capture pacing-update --parallel
+          cmake --build build_x64 --config RelWithDebInfo --target libobs-d3d11 win-capture pacing-update obs-qsv11 --parallel
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $renderer = Get-ChildItem build_x64 -Recurse -File -Filter libobs-d3d11.dll | Select-Object -First 1
           if (!$renderer) { throw "Missing D3D11 renderer" }
@@ -89,12 +89,24 @@ jobs:
           $module = Get-ChildItem build_x64 -Recurse -File -Filter pacing-update.dll | Select-Object -First 1
           if (!$module) { throw "Missing update plugin" }
           Copy-Item $module.FullName 'bundle/plugins/pacing-update/'
+      # Keep the old allowlist intact for the first update from R5.11 or earlier.
+      - name: Package QSV separately for the upgraded helper
+        shell: pwsh
+        run: |
+          Copy-Item bundle -Destination bundle-qsv -Recurse
+          $qsv = Get-ChildItem build_x64 -Recurse -File -Filter obs-qsv11.dll | Select-Object -First 1
+          if (!$qsv) { throw "Missing QSV plugin" }
+          $dir = "bundle-qsv/core/obs-qsv11"
+          New-Item -ItemType Directory -Force "$dir/data/locale" | Out-Null
+          Copy-Item $qsv.FullName "$dir/obs-qsv11.dll"
+          Copy-Item plugins/obs-qsv11/data/locale/en-US.ini,plugins/obs-qsv11/data/locale/ja-JP.ini "$dir/data/locale/"
+          Copy-Item bundle/plugins/pacing-update/data/build.txt bundle-qsv/plugins/pacing-update/data/qsv-build.txt
       - name: Test patch and build the one-time installer
         shell: pwsh
         run: |
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           $flags = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/reference:System.Web.Extensions.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Windows.Forms.dll')
-          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle).Path,(Join-Path $PWD 'Pacing.zip'))
+          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle-qsv).Path,(Join-Path $PWD 'Pacing.zip'))
           ./test-update.exe Pacing.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $csc @flags /target:winexe '/resource:Pacing.zip,Pacing.zip' /out:Install-Pacing-R3.exe plugins\pacing-update\Updater.cs
@@ -103,6 +115,11 @@ jobs:
         with:
           name: Pacing-33.0.3-x64
           path: bundle/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Pacing-33.0.3-x64-QSV
+          path: bundle-qsv/
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

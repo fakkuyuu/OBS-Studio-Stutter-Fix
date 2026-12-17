@@ -145,8 +145,26 @@ mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 
 	m_pmfxENC = new MFXVideoENCODE(m_session);
 
+	const bool tune = pParams->extBRC || pParams->brcBufferSeconds;
+	const qsv_param_t requested = *pParams;
 	InitParams(pParams, codec);
+	if (tune)
+		info("Pacing QSV AVC CBR requested: ExtBRC=%s buffer=%u KB initial=%u KB",
+		     requested.extBRC ? "on" : "default", (unsigned)m_mfxEncParams.mfx.BufferSizeInKB,
+		     (unsigned)m_mfxEncParams.mfx.InitialDelayInKB);
+
 	sts = m_pmfxENC->Query(&m_mfxEncParams, &m_mfxEncParams);
+	if (tune && (sts == MFX_ERR_UNSUPPORTED || sts == MFX_ERR_INVALID_VIDEO_PARAM ||
+		     sts == MFX_ERR_UNDEFINED_BEHAVIOR ||
+		     (sts >= 0 && requested.extBRC && m_co2.ExtBRC != MFX_CODINGOPTION_ON))) {
+		warn("Pacing QSV options rejected during Query (%d), retrying encoder defaults", (int)sts);
+		*pParams = requested;
+		pParams->extBRC = false;
+		pParams->brcBufferSeconds = 0;
+		extendedBuffers.clear();
+		InitParams(pParams, codec);
+		sts = m_pmfxENC->Query(&m_mfxEncParams, &m_mfxEncParams);
+	}
 	MSDK_IGNORE_MFX_STS(sts, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
@@ -158,6 +176,27 @@ mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 
 	sts = GetVideoParam(codec);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
+
+	if (tune) {
+		mfxExtCodingOption2 active = {};
+		active.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
+		active.Header.BufferSz = sizeof(active);
+		mfxExtBuffer *ext = &active.Header;
+		mfxVideoParam params = {};
+		params.ExtParam = &ext;
+		params.NumExtParam = 1;
+		const mfxStatus query = m_pmfxENC->GetVideoParam(&params);
+		const char *mode = "unknown";
+		if (query == MFX_ERR_NONE && active.ExtBRC == MFX_CODINGOPTION_ON)
+			mode = "on";
+		else if (query == MFX_ERR_NONE && active.ExtBRC == MFX_CODINGOPTION_OFF)
+			mode = "off";
+		const auto &applied = m_parameter.mfx;
+		const unsigned mult = applied.BRCParamMultiplier ? applied.BRCParamMultiplier : 1;
+		info("Pacing QSV active: ExtBRC=%s buffer=%u KB initial=%u KB target=%u kbps query=%d", mode,
+		     applied.BufferSizeInKB * mult, applied.InitialDelayInKB * mult, applied.TargetKbps * mult,
+		     (int)query);
+	}
 
 	sts = InitBitstream();
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
@@ -261,7 +300,11 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 	case MFX_RATECONTROL_CBR:
 		m_mfxEncParams.mfx.TargetKbps = pParams->nTargetBitRate;
 
-		if (HasOptimizedBRCSupport(platform, m_ver, pParams->nRateControl)) {
+		// Size at startup only. Dynamic bitrate resets retain the allocated buffer.
+		if (pParams->brcBufferSeconds) {
+			m_mfxEncParams.mfx.BufferSizeInKB =
+				(mfxU16)((unsigned)pParams->nTargetBitRate * pParams->brcBufferSeconds / 8);
+		} else if (HasOptimizedBRCSupport(platform, m_ver, pParams->nRateControl)) {
 			m_mfxEncParams.mfx.BufferSizeInKB = (pParams->nTargetBitRate / 8) * 1;
 		} else {
 			m_mfxEncParams.mfx.BufferSizeInKB = (pParams->nTargetBitRate / 8) * 2;
@@ -295,6 +338,8 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 	memset(&m_co2, 0, sizeof(mfxExtCodingOption2));
 	m_co2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
 	m_co2.Header.BufferSz = sizeof(m_co2);
+	if (pParams->extBRC)
+		m_co2.ExtBRC = MFX_CODINGOPTION_ON;
 	if (pParams->bRepeatHeaders) {
 		m_co2.RepeatPPS = MFX_CODINGOPTION_ON;
 	} else {
@@ -308,7 +353,7 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 	PRAGMA_WARN_PUSH
 	PRAGMA_WARN_DEPRECATION
 	// LA VME/ENC case for older platforms
-	if (pParams->nLADEPTH && codec == QSV_CODEC_AVC && m_mfxEncParams.mfx.LowPower != MFX_CODINGOPTION_ON &&
+	if (!pParams->extBRC && pParams->nLADEPTH && codec == QSV_CODEC_AVC && m_mfxEncParams.mfx.LowPower != MFX_CODINGOPTION_ON &&
 	    platform.CodeName >= MFX_PLATFORM_ICELAKE) {
 		if (pParams->nRateControl == MFX_RATECONTROL_CBR) {
 			pParams->nRateControl = MFX_RATECONTROL_LA_HRD;
@@ -323,7 +368,7 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 
 	// LA VDENC case for newer platform, works only under CBR / VBR
 	if (pParams->nRateControl == MFX_RATECONTROL_CBR || pParams->nRateControl == MFX_RATECONTROL_VBR) {
-		if (pParams->nLADEPTH && m_mfxEncParams.mfx.LowPower == MFX_CODINGOPTION_ON) {
+		if (!pParams->extBRC && pParams->nLADEPTH && m_mfxEncParams.mfx.LowPower == MFX_CODINGOPTION_ON) {
 			m_co2.LookAheadDepth = pParams->nLADEPTH;
 		}
 	}
