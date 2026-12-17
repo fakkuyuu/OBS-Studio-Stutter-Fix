@@ -86,6 +86,9 @@ protected:
 	mfxStatus AllocateSurfaces();
 	mfxStatus GetVideoParam(enum qsv_codec codec);
 	mfxStatus InitBitstream();
+#ifdef _WIN32
+	mfxStatus WarmupAVC();
+#endif
 	mfxStatus LoadNV12(mfxFrameSurface1 *pSurface, uint8_t *pDataY, uint8_t *pDataUV, uint32_t strideY,
 			   uint32_t strideUV);
 	mfxStatus LoadP010(mfxFrameSurface1 *pSurface, uint8_t *pDataY, uint8_t *pDataUV, uint32_t strideY,
@@ -128,6 +131,8 @@ private:
 	int m_nTaskIdx;
 	int m_nFirstSyncTask;
 	mfxBitstream m_outBitstream;
+	bool countedOpen = false;
+	bool firstSync = true;
 	bool m_bUseD3D11;
 	bool m_bUseTexAlloc;
 	static mfxU16 g_numEncodersOpen;

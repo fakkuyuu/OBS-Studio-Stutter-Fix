@@ -60,6 +60,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <vpl/mfxvideo++.h>
 #include <vpl/mfxdispatcher.h>
 #include <obs-module.h>
+#include <util/platform.h>
 
 #define do_log(level, format, ...) blog(level, "[qsv encoder: '%s'] " format, "msdk_impl", ##__VA_ARGS__)
 
@@ -130,6 +131,65 @@ QSV_Encoder_Internal::~QSV_Encoder_Internal()
 	}
 }
 
+#ifdef _WIN32
+// Only the AVC system-memory input path uses this. Keep the trial surface,
+// bitstream and sync point separate from the live queue. Close the trial
+// encoder before freeing any storage, even if the driver timed out.
+mfxStatus QSV_Encoder_Internal::WarmupAVC()
+{
+	const uint64_t begin = os_gettime_ns();
+	mfxFrameSurface1 surface = *m_pmfxSurfaces[0];
+	mfxFrameData &data = surface.Data;
+	mfxStatus result = m_mfxAllocator.Lock(m_mfxAllocator.pthis, data.MemId, &data);
+	if (result == MFX_ERR_NONE) {
+		const size_t pitch = data.Pitch;
+		if (data.Y && data.UV && pitch >= surface.Info.Width && surface.Info.CropW && surface.Info.CropH &&
+		    surface.Info.CropX + surface.Info.CropW <= surface.Info.Width &&
+		    surface.Info.CropY + surface.Info.CropH <= surface.Info.Height) {
+			// Touch only the pixels LoadNV12 will replace on the first real input.
+			const mfxFrameInfo &info = surface.Info;
+			for (size_t y = 0; y < info.CropH; ++y)
+				memset(data.Y + (info.CropY + y) * pitch + info.CropX, 16, info.CropW);
+			for (size_t y = 0; y < info.CropH / 2; ++y)
+				memset(data.UV + (info.CropY / 2 + y) * pitch + info.CropX, 128, info.CropW);
+		} else {
+			result = MFX_ERR_LOCK_MEMORY;
+		}
+		const mfxStatus unlocked = m_mfxAllocator.Unlock(m_mfxAllocator.pthis, data.MemId, &data);
+		if (unlocked != MFX_ERR_NONE)
+			result = unlocked;
+	}
+
+	mfxBitstream packet{};
+	packet.MaxLength = (mfxU32)m_mfxEncParams.mfx.BufferSizeInKB * 1000u;
+	if (packet.MaxLength < 65536)
+		packet.MaxLength = 65536;
+	std::vector<mfxU8> storage(packet.MaxLength);
+	packet.Data = storage.data();
+	mfxSyncPoint sync = nullptr;
+	data.TimeStamp = 0;
+	if (result == MFX_ERR_NONE) {
+		result = m_pmfxENC->EncodeFrameAsync(nullptr, &surface, &packet, &sync);
+		if (result == MFX_ERR_MORE_DATA && !sync)
+			result = m_pmfxENC->EncodeFrameAsync(nullptr, nullptr, &packet, &sync);
+		if (result >= 0 && sync)
+			result = MFXVideoCORE_SyncOperation(m_session, sync, 2000);
+	}
+	const bool ok = result == MFX_ERR_NONE && sync && packet.DataLength;
+	const mfxStatus closed = m_pmfxENC->Close();
+	if (closed < 0) {
+		warn("Pacing QSV warmup close failed (%d)", (int)closed);
+		return closed;
+	}
+	// Reuse the hardware session but start a fresh sequence and rate control.
+	const mfxStatus opened = m_pmfxENC->Init(&m_mfxEncParams);
+	blog(ok && opened >= 0 ? LOG_INFO : LOG_WARNING,
+	     "[Pacing QSV] warmup=%s status=%d init=%d elapsed_ms=%.2f", ok ? "done" : "failed",
+	     (int)result, (int)opened, (os_gettime_ns() - begin) / 1000000.0);
+	return opened;
+}
+#endif
+
 mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 {
 	mfxStatus sts = MFX_ERR_NONE;
@@ -174,6 +234,14 @@ mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 	sts = m_pmfxENC->Init(&m_mfxEncParams);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
+#ifdef _WIN32
+	if (codec == QSV_CODEC_AVC && pParams->warmup && m_bUseTexAlloc && m_nSurfNum &&
+	    m_mfxEncParams.mfx.FrameInfo.FourCC == MFX_FOURCC_NV12) {
+		sts = WarmupAVC();
+		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
+	}
+#endif
+
 	sts = GetVideoParam(codec);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
@@ -203,6 +271,7 @@ mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 
 	if (sts >= MFX_ERR_NONE) {
 		g_numEncodersOpen++;
+		countedOpen = true;
 	}
 	return sts;
 }
@@ -779,7 +848,13 @@ mfxStatus QSV_Encoder_Internal::Encode(uint64_t ts, uint8_t *pDataY, uint8_t *pD
 
 	while (MFX_ERR_NOT_FOUND == nTaskIdx || MFX_ERR_NOT_FOUND == nSurfIdx) {
 		// No more free tasks or surfaces, need to sync
+		const uint64_t begin = firstSync ? os_gettime_ns() : 0;
 		sts = MFXVideoCORE_SyncOperation(m_session, m_pTaskPool[m_nFirstSyncTask].syncp, 60000);
+		if (firstSync) {
+			firstSync = false;
+			info("Pacing QSV first sync: status=%d wait_ms=%.2f", (int)sts,
+			     (os_gettime_ns() - begin) / 1000000.0);
+		}
 		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
 		mfxU8 *pTemp = m_outBitstream.Data;
@@ -963,7 +1038,8 @@ mfxStatus QSV_Encoder_Internal::ClearData()
 		m_outBitstream.Data = NULL;
 	}
 
-	if (sts >= MFX_ERR_NONE) {
+	if (countedOpen) {
+		countedOpen = false;
 		g_numEncodersOpen--;
 	}
 

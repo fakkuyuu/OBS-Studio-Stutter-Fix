@@ -2274,16 +2274,60 @@ void device_stage_texture(gs_device_t *device, gs_stagesurf_t *dst, gs_texture_t
 
 extern "C" void reset_duplicators(void);
 
+// CPU wall time at graphics API boundaries. No GPU queries or extra fences.
+// begin_frame runs before source ticks. Video mixes finish before the first
+// display readiness check (the previous swap chain may still be bound).
+struct render_timing {
+	uint64_t tick = 0, period = 0, start = 0, end = 0, scene = 0;
+	uint64_t pre = 0, draw = 0, map = 0, flush = 0;
+	uint64_t display = 0, wait = 0, present = 0;
+	bool saw_scene = false, preview = false, readback = false, deferred = false;
+
+	void begin(uint64_t next, uint64_t step, uint64_t now)
+	{
+		static thread_local uint64_t last_report = 0;
+		static thread_local uint64_t last_gap = 0;
+		const bool valid = tick && period && period == step && next > tick && now >= start;
+		const bool gap = valid && next - tick > period + period / 2;
+		const bool slow = valid && (deferred || now - start > period + period / 2 || end > tick + period);
+		// A slow previous tick must not suppress the actual clock discontinuity.
+		if ((gap && now - last_gap >= 500000000ULL) ||
+		    (!gap && slow && now - last_report >= 500000000ULL)) {
+			last_report = now;
+			if (gap)
+				last_gap = now;
+			blog(LOG_INFO,
+			     "[Pacing Render] tick_ns=%" PRIu64 " next_tick_ns=%" PRIu64
+			     " gap=%d start_late_ms=%.2f cycle_ms=%.2f pre_scene_ms=%.2f draw_ms=%.2f "
+			     "map_ms=%.2f flush_ms=%.2f display_ms=%.2f wait_ms=%.2f present_ms=%.2f "
+			     "tail_incl_sleep_ms=%.2f deferred=%d",
+			     tick, next, (int)gap, (start > tick ? start - tick : 0) / 1e6, (now - start) / 1e6,
+			     pre / 1e6, draw / 1e6, map / 1e6, flush / 1e6, display / 1e6, wait / 1e6,
+			     present / 1e6, (now - end) / 1e6, (int)deferred);
+		}
+		*this = {};
+		tick = next;
+		period = step;
+		start = end = now;
+	}
+};
+
+static thread_local render_timing timing;
+
 void device_begin_frame(gs_device_t *device)
 {
-	/* does nothing in D3D11 */
 	UNUSED_PARAMETER(device);
-
+	timing.begin(obs_get_video_frame_time(), obs_get_frame_interval_ns(), os_gettime_ns());
 	reset_duplicators();
 }
 
 void device_begin_scene(gs_device_t *device)
 {
+	timing.scene = os_gettime_ns();
+	if (!timing.saw_scene && timing.start) {
+		timing.pre = timing.scene - timing.start;
+		timing.saw_scene = true;
+	}
 	clear_textures(device);
 }
 
@@ -2352,8 +2396,12 @@ void device_draw(gs_device_t *device, enum gs_draw_mode draw_mode, uint32_t star
 
 void device_end_scene(gs_device_t *device)
 {
-	/* does nothing in D3D11 */
 	UNUSED_PARAMETER(device);
+	timing.end = os_gettime_ns();
+	if (timing.scene) {
+		(timing.preview ? timing.display : timing.draw) += timing.end - timing.scene;
+		timing.scene = 0;
+	}
 }
 
 void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swapchain)
@@ -2447,6 +2495,13 @@ bool device_is_present_ready(gs_device_t *device)
 
 	auto &w = chain->pacing.window;
 	++w.checks;
+	timing.preview = true;
+	timing.end = now;
+	if (device->preview_budget.defer_display(tick, now, interval, timing.tick == tick && timing.readback)) {
+		timing.deferred = true;
+		++w.skipped;
+		return false;
+	}
 	const HANDLE handle = chain->hWaitable;
 	if (!handle)
 		return true;
@@ -2459,7 +2514,9 @@ bool device_is_present_ready(gs_device_t *device)
 	if (result == WAIT_TIMEOUT && IsWindowVisible(chain->hwnd) &&
 	    device->preview_budget.take(tick, before, interval)) {
 		result = WaitForSingleObject(handle, 1);
-		const uint64_t elapsed = os_gettime_ns() - before;
+		timing.end = os_gettime_ns();
+		const uint64_t elapsed = timing.end - before;
+		timing.wait += elapsed;
 		if (elapsed > w.max_wait)
 			w.max_wait = elapsed;
 		if (result == WAIT_OBJECT_0) {
@@ -2481,7 +2538,9 @@ void device_present(gs_device_t *device)
 		const UINT interval = curSwapChain->hWaitable ? 1 : 0;
 		const uint64_t before = os_gettime_ns();
 		const HRESULT hr = curSwapChain->swap->Present(interval, 0);
-		curSwapChain->pacing.present(before, os_gettime_ns(), hr == S_OK);
+		timing.end = os_gettime_ns();
+		timing.present += timing.end - before;
+		curSwapChain->pacing.present(before, timing.end, hr == S_OK);
 		if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
 			device->RebuildDevice();
 		}
@@ -2492,7 +2551,10 @@ void device_present(gs_device_t *device)
 
 void device_flush(gs_device_t *device)
 {
+	const uint64_t before = os_gettime_ns();
 	device->context->Flush();
+	timing.end = os_gettime_ns();
+	timing.flush += timing.end - before;
 }
 
 void device_set_cull_mode(gs_device_t *device, enum gs_cull_mode mode)
@@ -2932,9 +2994,15 @@ enum gs_color_format gs_stagesurface_get_color_format(const gs_stagesurf_t *stag
 bool gs_stagesurface_map(gs_stagesurf_t *stagesurf, uint8_t **data, uint32_t *linesize)
 {
 	D3D11_MAPPED_SUBRESOURCE map;
-	if (FAILED(stagesurf->device->context->Map(stagesurf->texture, 0, D3D11_MAP_READ, 0, &map))) {
-		return false;
+	const uint64_t before = os_gettime_ns();
+	const HRESULT hr = stagesurf->device->context->Map(stagesurf->texture, 0, D3D11_MAP_READ, 0, &map);
+	timing.end = os_gettime_ns();
+	if (timing.saw_scene && !timing.scene && !timing.preview) {
+		timing.map += timing.end - before;
+		timing.readback |= SUCCEEDED(hr);
 	}
+	if (FAILED(hr))
+		return false;
 
 	*data = (uint8_t *)map.pData;
 	*linesize = map.RowPitch;

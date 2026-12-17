@@ -170,6 +170,9 @@ static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec
 
 	if (codec == QSV_CODEC_AVC && ver >= 2) {
 		obs_data_set_default_bool(settings, "pacing_extbrc", false);
+#ifdef _WIN32
+		obs_data_set_default_bool(settings, "pacing_warmup", true);
+#endif
 		obs_data_set_default_int(settings, "pacing_buffer_sec", 0);
 	}
 
@@ -320,6 +323,9 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 
 	const bool cbr = astrcmpi(rate_control, "CBR") == 0;
+	p = obs_properties_get(ppts, "pacing_warmup");
+	if (p)
+		obs_property_set_visible(p, cbr);
 	p = obs_properties_get(ppts, "pacing_extbrc");
 	if (p)
 		obs_property_set_visible(p, cbr);
@@ -400,6 +406,10 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 		obs_property_list_add_int(prop, "3 s", 3);
 		obs_property_list_add_int(prop, "4 s", 4);
 		obs_property_set_long_description(prop, obs_module_text("Pacing.Buffer.Help"));
+#ifdef _WIN32
+		prop = obs_properties_add_bool(props, "pacing_warmup", obs_module_text("Pacing.Warmup"));
+		obs_property_set_long_description(prop, obs_module_text("Pacing.Warmup.Help"));
+#endif
 	}
 
 	if (ver >= 2) {
@@ -622,6 +632,7 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 	const long long seconds = obs_data_get_int(settings, "pacing_buffer_sec");
 	obsqsv->params.brcBufferSeconds = pacing_cbr && seconds >= 2 && seconds <= 4 ? (mfxU16)seconds : 0;
 	obsqsv->params.extBRC = pacing_cbr && obs_data_get_bool(settings, "pacing_extbrc");
+	obsqsv->params.warmup = pacing_cbr && obs_data_get_bool(settings, "pacing_warmup");
 
 	obsqsv->params.nLADEPTH = (mfxU16)0;
 	if (astrcmpi(latency, "ultra-low") == 0) {
@@ -818,6 +829,8 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 	}
 
 	if (update_settings(obsqsv, settings)) {
+		if (useTexAlloc)
+			obsqsv->params.warmup = false;
 		pthread_mutex_lock(&g_QsvLock);
 		obsqsv->context = qsv_encoder_open(&obsqsv->params, codec, useTexAlloc);
 		pthread_mutex_unlock(&g_QsvLock);

@@ -15,6 +15,15 @@ int main()
 	assert(!budget.take(tick, tick - 1, dt));
 	assert(budget.take(tick, tick, dt));
 
+	assert(!budget.defer_display(tick, tick + 2 * dt, dt, false));
+	assert(!budget.defer_display(tick, tick - 1, dt, true));
+	assert(!budget.defer_display(tick, tick + 2 * dt, 0, true));
+	assert(!budget.defer_display(tick, tick + dt + dt * 2 / 3 - 1, dt, true));
+	assert(budget.defer_display(tick, tick + dt + dt * 2 / 3, dt, true));
+	assert(budget.defer_display(tick, tick + 2 * dt, dt, true));
+	assert(!budget.defer_display(tick + dt, tick + 3 * dt, dt, true));
+	assert(budget.defer_display(tick + 500000000, tick + 500000000 + 2 * dt, dt, true));
+
 	preview_pacing p;
 	for (int i = 0; i < 300; ++i) {
 		assert(!p.check(tick, tick, dt));

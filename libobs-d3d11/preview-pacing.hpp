@@ -6,6 +6,24 @@
 // Reserve at least 3 ms for drawing and avoid waiting on very fast outputs.
 struct preview_wait_budget {
 	uint64_t used_tick = 0;
+	uint64_t shed_tick = 0;
+
+	// video_sleep duplicates the output at two periods. Only give up a
+	// display update when readback already consumed most of that budget.
+	// All windows share the decision. Never drop successive previews.
+	bool defer_display(uint64_t tick, uint64_t now, uint64_t interval, bool readback)
+	{
+		if (!tick || !readback || !interval || now < tick)
+			return false;
+		if (shed_tick == tick)
+			return true;
+		if (now - tick < interval + interval * 2 / 3)
+			return false;
+		if (shed_tick && tick > shed_tick && tick - shed_tick < 500000000ULL)
+			return false;
+		shed_tick = tick;
+		return true;
+	}
 
 	bool take(uint64_t tick, uint64_t now, uint64_t interval)
 	{

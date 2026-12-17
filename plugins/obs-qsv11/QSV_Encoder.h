@@ -104,6 +104,7 @@ typedef struct {
 	mfxU16 nRateControl;
 	mfxU16 brcBufferSeconds;
 	bool extBRC;
+	bool warmup;
 	mfxU16 nAccuracy;
 	mfxU16 nConvergence;
 	mfxU16 nQPI;

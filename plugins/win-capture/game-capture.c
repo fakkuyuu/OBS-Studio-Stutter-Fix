@@ -201,6 +201,9 @@ struct game_capture {
 
 	void (*copy_texture)(struct game_capture *);
 
+	uint64_t last_slow_tick;
+	uint64_t last_slow_render;
+
 	PFN_SetThreadDpiAwarenessContext set_thread_dpi_awareness_context;
 	PFN_GetThreadDpiAwarenessContext get_thread_dpi_awareness_context;
 	PFN_GetWindowDpiAwarenessContext get_window_dpi_awareness_context;
@@ -1821,7 +1824,7 @@ static void check_foreground_window(struct game_capture *gc, float seconds)
 	}
 }
 
-static void game_capture_tick(void *data, float seconds)
+static void game_capture_tick_impl(void *data, float seconds)
 {
 	struct game_capture *gc = data;
 	bool deactivate = os_atomic_set_bool(&gc->deactivate_hook, false);
@@ -2008,7 +2011,7 @@ static inline void game_capture_render_cursor(struct game_capture *gc)
 	cursor_draw(&gc->cursor_data, -p.x, -p.y, gc->global_hook_info->cx, gc->global_hook_info->cy);
 }
 
-static void game_capture_render(void *data, gs_effect_t *unused)
+static void game_capture_render_impl(void *data, gs_effect_t *unused)
 {
 	UNUSED_PARAMETER(unused);
 
@@ -2221,6 +2224,32 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 
 		gs_set_linear_srgb(previous);
 	}
+}
+
+static void report_slow_capture(struct game_capture *gc, const char *stage, uint64_t start, uint64_t *last)
+{
+	const uint64_t now = os_gettime_ns();
+	if (now - start < 4000000ULL || now - *last < 500000000ULL)
+		return;
+	*last = now;
+	info("[Pacing Capture] tick_ns=%" PRIu64 " stage=%s elapsed_ms=%.2f", obs_get_video_frame_time(), stage,
+	     (now - start) / 1e6);
+}
+
+static void game_capture_tick(void *data, float seconds)
+{
+	struct game_capture *gc = data;
+	const uint64_t start = os_gettime_ns();
+	game_capture_tick_impl(data, seconds);
+	report_slow_capture(gc, "tick", start, &gc->last_slow_tick);
+}
+
+static void game_capture_render(void *data, gs_effect_t *effect)
+{
+	struct game_capture *gc = data;
+	const uint64_t start = os_gettime_ns();
+	game_capture_render_impl(data, effect);
+	report_slow_capture(gc, "render", start, &gc->last_slow_render);
 }
 
 static uint32_t game_capture_width(void *data)
