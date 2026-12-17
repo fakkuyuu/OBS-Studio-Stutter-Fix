@@ -20,7 +20,7 @@ static class Updater
     const long RepoId = 1496193777;
     const long WorkflowId = 453437600;
     const string Branch = "experiment/game-capture-pacing";
-    const string Api = "https://api.github.com/repos/fakkuyuu/obs-studio/actions/";
+    const string Api = "https://api.github.com/repositories/1496193777/actions/";
     const string Name = "Pacing-33.0.3-x64-QSV";
     const string QsvBuild = "plugins/pacing-update/data/qsv-build.txt";
     const string Build = "plugins/pacing-update/data/build.txt";
@@ -133,13 +133,26 @@ static class Updater
         using (var stream = Console.OpenStandardOutput()) stream.Write(bytes, 0, bytes.Length);
     }
 
+    // GitHub's status index can lag behind the run list. Select from the
+    // branch's recent pushes and require both completion and success locally.
+    static Dictionary<string,object> LatestSuccess(object[] rows)
+    {
+        return rows.Cast<Dictionary<string,object>>()
+            .Where(r => (string)r["status"] == "completed" && (string)r["conclusion"] == "success")
+            .OrderByDescending(r => Convert.ToInt32(r["run_number"]))
+            .FirstOrDefault();
+    }
+
     static void Check(int requested)
     {
         VerifyRoot();
         int local = Installed();
-        var rows = Items("workflows/capture-pacing.yaml/runs?branch=experiment%2Fgame-capture-pacing&status=success&event=push&per_page=1", "workflow_runs");
-        Require(rows.Length == 1, "No successful builds.");
-        var run = (Dictionary<string,object>)rows[0];
+        const string pushes = "workflows/capture-pacing.yaml/runs?branch=experiment%2Fgame-capture-pacing&event=push";
+        var run = LatestSuccess(Items(pushes + "&per_page=20", "workflow_runs"));
+        // Keep the old query as a fallback for a long streak of failed builds.
+        if (run == null)
+            run = LatestSuccess(Items(pushes + "&status=success&per_page=1", "workflow_runs"));
+        Require(run != null, "No successful builds.");
         var repo = (Dictionary<string,object>)run["repository"];
         var head = (Dictionary<string,object>)run["head_repository"];
         string fullName = (string)repo["full_name"];
@@ -329,6 +342,17 @@ static class Updater
 #if SELFTEST
     static int Test(string path)
     {
+        Func<int,string,string,object> fixture = (number, status, result) =>
+            new Dictionary<string,object> { { "run_number", number }, { "status", status }, { "conclusion", result } };
+        var pending = fixture(16, "in_progress", null);
+        var failedRun = fixture(15, "completed", "failure");
+        var canceled = fixture(14, "completed", "cancelled");
+        var current = fixture(13, "completed", "success");
+        var older = fixture(12, "completed", "success");
+        Require(LatestSuccess(new[] { pending, older, failedRun, current, canceled }) == current,
+                "Latest successful push not selected");
+        Require(LatestSuccess(new[] { pending, failedRun, canceled }) == null &&
+                LatestSuccess(new object[0]) == null, "Unfinished or failed push accepted");
         var next = Unpack(File.ReadAllBytes(path), false);
         Require(Number(next) == int.Parse(Environment.GetEnvironmentVariable("GITHUB_RUN_NUMBER")), "Wrong version");
         Root = Path.Combine(Path.GetTempPath(), "Pacing test 日本語 " + Guid.NewGuid());
