@@ -47,6 +47,8 @@ target_sources(
     monitor-capture.c
     nt-stuff.c
     nt-stuff.h
+    pacing-trace.c
+    pacing-trace.h
     plugin-main.c
     window-capture.c
 )
@@ -67,6 +69,7 @@ target_link_libraries(
     OBS::inject-library
     OBS::ipc-util
     OBS::libobs
+    OBS::frontend-api
     OBS::obfuscate
     OBS::w32-pthreads
     OBS::winrt-headers

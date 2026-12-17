@@ -3,6 +3,7 @@
 
 #include <d3d11.h>
 #include "pixel-pacing.h"
+#include "pacing-trace.h"
 
 #define PROBE_DEPTH 4
 
@@ -15,7 +16,7 @@ struct probe_surface {
 };
 
 struct probe_stamp {
-	uint32_t frame, seq;
+	struct trace_frame trace;
 	uint64_t time_ns;
 };
 
@@ -26,11 +27,33 @@ struct pixel_probe {
 	ID3D11Device *device;
 	unsigned head, queued, samples, missed, game_holds, program_holds, both, logged;
 	uint64_t rendered, submitted;
+	uint32_t trace_id;
 	bool failed;
 };
 
+static volatile LONG next_trace_id;
+
+/* Hash only the bytes copied from already mapped patches. Ignore row padding. */
+static uint32_t patch_hash(const struct probe_surface *s)
+{
+	uint32_t hash = 2166136261u;
+	for (unsigned y = 0; y < PROBE_ROWS; y++) {
+		for (unsigned x = 0; x < PROBE_WIDTH * s->bytes; x += 4) {
+			uint32_t word;
+			memcpy(&word, &s->previous.data[y][x], sizeof(word));
+			hash = (hash ^ word) * 16777619u;
+		}
+	}
+	return hash;
+}
+
 static void probe_clear(struct pixel_probe *p)
 {
+	/* Never wait for pending GPU copies at teardown or on a resize. */
+	for (unsigned n = 0; n < p->queued; ++n) {
+		unsigned slot = (p->head + PROBE_DEPTH - p->queued + n) % PROBE_DEPTH;
+		pacing_trace_frame(&p->stamps[slot].trace, false);
+	}
 	for (unsigned i = 0; i < PROBE_DEPTH; i++) {
 		ID3D11Texture2D *game = p->game.stage[i];
 		ID3D11Texture2D *program = p->program.stage[i];
@@ -115,7 +138,13 @@ static void probe_result(struct game_capture *gc, struct probe_stamp stamp, unsi
 {
 	struct pixel_probe *p = gc->probe;
 	struct pixel_history before = p->history;
-	const unsigned flags = pixel_edge(&p->history, stamp.frame, stamp.seq, game, program);
+	struct trace_frame *trace = &stamp.trace;
+	trace->game_motion = game;
+	trace->program_motion = program;
+	trace->game_hash = patch_hash(&p->game);
+	trace->program_hash = patch_hash(&p->program);
+	pacing_trace_frame(trace, true);
+	const unsigned flags = pixel_edge(&p->history, trace->frame, trace->seq, game, program);
 	p->samples++;
 	if (flags & HOLD_GAME)
 		p->game_holds++;
@@ -124,13 +153,13 @@ static void probe_result(struct game_capture *gc, struct probe_stamp stamp, unsi
 	if (flags == (HOLD_GAME | HOLD_PROGRAM))
 		p->both++;
 
-	const uint32_t step = stamp.frame - before.frame;
+	const uint32_t step = trace->frame - before.frame;
 	if ((flags || (before.valid && step > 1)) && p->logged < 12) {
 		p->logged++;
 		const uint64_t now = os_gettime_ns();
 		info("Pixel pacing R4: frame=%u step=%u seq=%u advance=%u game=%u->%u program=%u->%u "
 		     "hold=%u/%u age_ms=%.2f",
-		     stamp.frame, step, stamp.seq, stamp.seq - before.seq, before.game, game, before.program,
+		     trace->frame, step, trace->seq, trace->seq - before.seq, before.game, game, before.program,
 		     program, !!(flags & HOLD_GAME), !!(flags & HOLD_PROGRAM),
 		     now >= stamp.time_ns ? (double)(now - stamp.time_ns) / 1000000.0 : 0.0);
 	}
@@ -177,6 +206,8 @@ static void probe_rendered(void *data)
 			return;
 		}
 		p->device = device;
+		p->trace_id = (uint32_t)InterlockedIncrement(&next_trace_id);
+		info("R5.10 trace: source=%u game=%ux%u program=%ux%u", p->trace_id, g.Width, g.Height, m.Width, m.Height);
 		info("Pixel pacing R4: active, game and program motion per thousand, 4-frame async readback");
 	}
 
@@ -188,14 +219,23 @@ static void probe_rendered(void *data)
 		if (probe_read(ctx, &p->game, i, &a) && probe_read(ctx, &p->program, i, &b)) {
 			probe_result(gc, p->stamps[i], a, b);
 		} else {
+			pacing_trace_frame(&p->stamps[i].trace, false);
 			p->missed++;
 			p->history.valid = false;
 		}
 	} else {
 		p->queued++;
 	}
-	p->stamps[i].frame = obs_get_total_frames();
-	p->stamps[i].seq = gc->pacing.shown;
+	p->stamps[i].trace = (struct trace_frame){
+		.cts = p->submitted,
+		.present = gc->pacing.last_present,
+		.source = p->trace_id,
+		.frame = obs_get_total_frames(),
+		.seq = gc->pacing.shown,
+		.early = gc->pacing.early,
+		.clock_holds = gc->pacing.clock_holds,
+		.read_timeouts = gc->pacing.read_timeouts,
+	};
 	p->stamps[i].time_ns = os_gettime_ns();
 	probe_copy(ctx, p->game.stage[i], game, &g);
 	probe_copy(ctx, p->program.stage[i], program, &m);

@@ -7,6 +7,7 @@
 #include <file-updater/file-updater.h>
 
 #include "compat-helpers.h"
+#include "pacing-trace.h"
 #include "compat-format-ver.h"
 #ifdef OBS_LEGACY
 #include "compat-config.h"
@@ -149,12 +150,14 @@ bool obs_module_load(void)
 	init_hook_files();
 	init_hooks_thread = CreateThread(NULL, 0, init_hooks, config_path, 0, NULL);
 	obs_register_source(&game_capture_info);
+	pacing_trace_start();
 
 	return true;
 }
 
 void obs_module_unload(void)
 {
+	pacing_trace_stop();
 	wait_for_hook_initialization();
 	update_info_destroy(update_info);
 	compat_json_free();
