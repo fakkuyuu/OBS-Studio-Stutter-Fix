@@ -7,7 +7,7 @@ permissions:
   actions: read
 jobs:
   portable:
-    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix'
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && !startsWith(github.event.head_commit.message, 'Docs:')
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -103,3 +103,58 @@ jobs:
             --prerelease --latest=false --notes-file notes.md
           gh release download pacing-r5.14 -R "$GITHUB_REPOSITORY" -p '*.zip' -D verify
           (cd verify && sha256sum --check ../*.sha256)
+  test-notes:
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.event.before == '94602b025face44973ce0cdfb3293cf0abdd081e' && startsWith(github.event.head_commit.message, 'Docs:')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Update only the R5.14 release description
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > before.md <<'EXPECTED'
+          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+
+          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
+          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
+          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
+
+          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
+
+          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
+          EXPECTED
+          cat > notes.md <<'UPDATED'
+          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+
+          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
+          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
+          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
+
+          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
+
+          ### Test setup
+
+          I recorded **Gradius V** in **PCSX2** using OBS Game Capture with Direct3D 11. Both runs used sequential buffering (R4.9 mode) with game presentation timestamps off.
+
+          - Windows 10 22H2 (64-bit), Intel Core i7-10700K, 32 GB RAM
+          - AMD Radeon RX 470 (8 GB) and Intel UHD Graphics 630
+
+          Both recordings used **1920×1080 at 60 fps**, H.264 High, CBR at 6,000 kbps, a 2-second keyframe interval and 0 B-frames.
+
+          | Encoder | Build tested | Encoder settings |
+          | --- | --- | --- |
+          | Intel Quick Sync H.264 (UHD 630) | R5.14 | TU4, normal latency, 3-second CBR buffer (2,250 KB), ExtBRC off, warm-up on |
+          | AMD HW H.264 (AMF, RX 470) | R5.11 | Balanced selected, Speed reported by OBS during recording, pre-analysis off |
+
+          These were separate test runs on one PC.
+
+          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
+          UPDATED
+          api="repos/$GITHUB_REPOSITORY/releases/487269265"
+          gh api "$api" > release.json
+          jq -e --rawfile expected before.md '.tag_name == "pacing-r5.14" and .draft == false and .body == $expected' release.json >/dev/null
+          jq -n --rawfile body notes.md '{body:$body}' | gh api --method PATCH "$api" --input - > updated.json
+          jq -e --slurpfile old release.json --rawfile notes notes.md '.body == $notes and .tag_name == $old[0].tag_name and .prerelease == $old[0].prerelease and ([.assets[].id]|sort) == ([$old[0].assets[].id]|sort)' updated.json
