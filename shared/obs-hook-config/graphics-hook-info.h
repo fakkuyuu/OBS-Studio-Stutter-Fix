@@ -100,6 +100,13 @@ struct timed_shtex {
 	struct pacing_stamp stamp[PACING_SLOTS];
 };
 
+/* reserved[3] requests diagnostics independently of the frame selection
+ * policy. Both timestamps belong to the same generation under busy[slot]. */
+struct traced_shtex {
+	struct timed_shtex timed;
+	uint64_t publish_ns[PACING_SLOTS];
+};
+
 enum capture_type {
 	CAPTURE_TYPE_MEMORY,
 	CAPTURE_TYPE_TEXTURE,

@@ -2,18 +2,25 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include "../../plugins/win-capture/pacing-trace.h"
 
 /* Run the real reader with deterministic clocks and simulated textures. */
 typedef int32_t LONG;
 struct paced_shtex {
-	volatile LONG busy[PACING_SLOTS], latest, ready, sync_failed;
+	volatile LONG busy[PACING_SLOTS], latest, ready, sync_failed, write_timeouts;
 	uint32_t handles[PACING_SLOTS];
 };
 struct timed_shtex {
 	struct paced_shtex base;
 	struct pacing_stamp stamp[PACING_SLOTS];
 };
+struct traced_shtex {
+	struct timed_shtex timed;
+	uint64_t publish_ns[PACING_SLOTS];
+};
 struct game_capture {
+	struct pacing_observation observation;
+	bool trace_reads;
 	struct paced_shtex *data;
 	struct pacing_cursor pacing;
 	uint32_t *texture, *paced_inputs[PACING_SLOTS];
@@ -287,8 +294,59 @@ static void check_pixel_pacing(void)
 	puts("Pixel pacing: two holds, independent stages, pause, gap and wrap passed");
 }
 
+static void check_observation(void)
+{
+	uint32_t output = 0, slots[] = {4, 1, 2, 3};
+	struct traced_shtex trace = {0};
+	struct paced_shtex *r = &trace.timed.base;
+	struct game_capture gc = {.data = r, .trace_reads = true, .texture = &output,
+				  .paced_inputs = {slots, slots + 1, slots + 2, slots + 3}};
+	const struct pacing_observation *o = &gc.observation;
+	r->ready = 1;
+	r->latest = 2;
+	r->write_timeouts = 7;
+	tick = 90000000000ULL;
+	now = tick + 6000000;
+	for (unsigned i = 1; i <= 3; i++) {
+		trace.timed.stamp[i] = (struct pacing_stamp){.sequence = i, .ns = tick + i};
+		trace.publish_ns[i] = tick + i + 100;
+	}
+	copy_paced_texture(&gc);
+	assert(output == 1 && !gc.pacing.timed && o->early_result == PACE_COPY && o->hook_ns == tick + 1);
+	assert(o->publish_ns == tick + 101 && o->early_ns == now && o->acquired_ns == now);
+	assert(o->write_timeouts == 7 && o->final_latest == 2 && !o->retry_ns);
+	copy_paced_texture(&gc);
+	assert(output == 2 && o->publish_ns == tick + 102);
+	copy_paced_texture(&gc);
+	now += 30000;
+	retry_paced_texture(&gc);
+	assert(o->early_result == PACE_NO_NEW && o->retry_result == PACE_NO_NEW && !o->publish_ns);
+	assert(o->final_poll_ns == now && o->retry_latest == 2 && !o->hook_ns && !o->acquired_ns);
+	r->latest = 3;
+	r->busy[3] = 1;
+	copy_paced_texture(&gc);
+	r->busy[3] = 0;
+	retry_paced_texture(&gc);
+	assert(output == 3 && o->early_result == PACE_BUSY && o->retry_result == PACE_COPY);
+	assert(o->publish_ns == tick + 103 && o->final_latest == 3);
+	r->latest = 4;
+	r->handles[0] = 1;
+	sync_error = 0;
+	available_key = 0;
+	copy_paced_texture(&gc);
+	assert(o->early_result == PACE_TIMEOUT && !o->publish_ns);
+	available_key = pacing_key(4);
+	trace.timed.stamp[0].sequence = 0;
+	trace.publish_ns[0] = 123;
+	retry_paced_texture(&gc);
+	assert(output == 4 && o->retry_result == PACE_COPY && !o->publish_ns);
+	puts("Trace: sequential handoff, actual poll, hold, busy, key timeout and stale stamp passed");
+}
+
 int main(void)
 {
+	check_observation();
+	copied = 0;
 	check_pixel_pacing();
 	check_retry();
 	check_keyed();

@@ -227,6 +227,7 @@ static void probe_rendered(void *data)
 		p->queued++;
 	}
 	p->stamps[i].trace = (struct trace_frame){
+		.read = gc->observation,
 		.cts = p->submitted,
 		.present = gc->pacing.last_present,
 		.source = p->trace_id,

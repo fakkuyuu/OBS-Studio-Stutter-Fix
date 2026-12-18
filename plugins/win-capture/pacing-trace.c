@@ -164,16 +164,45 @@ static void recording_event(enum obs_frontend_event event, void *param)
 	}
 }
 
+static const char *read_result(enum pacing_result result)
+{
+	switch (result) {
+	case PACE_COPY: return "copy";
+	case PACE_CLOCK_HOLD: return "clock_hold";
+	case PACE_NO_NEW: return "no_new";
+	case PACE_NO_PICK: return "no_pick";
+	case PACE_BUSY: return "busy";
+	case PACE_STALE: return "stale";
+	case PACE_TIMEOUT: return "key_timeout";
+	case PACE_SYNC_ERROR: return "sync_error";
+	default: return "";
+	}
+}
+
+/* Keep the R5.10 columns in place. Each row has eleven new fields. */
+static void write_observation(FILE *file, const struct pacing_observation *o)
+{
+	if (!o || !o->early_ns) {
+		fputs(",,,,,,,,,,,\n", file);
+		return;
+	}
+	fprintf(file, ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%s,%" PRIu64 ",%u,%" PRIu64 ",%u,%s,%" PRIu64 ",%u\n",
+		o->hook_ns, o->publish_ns, o->early_ns, read_result(o->early_result), o->retry_ns, o->retry_latest,
+		o->final_poll_ns, o->final_latest, read_result(o->retry_result), o->acquired_ns, o->write_timeouts);
+}
+
 static void write_row(FILE *file, const struct trace_row *row)
 {
 	if (row->type == RAW) {
-		fprintf(file, "raw,%" PRIu64 ",,,,,,,,,,,,,,,,,,,,,,,%08x\n", row->frame.cts, row->frame.game_hash);
+		fprintf(file, "raw,%" PRIu64 ",,,,,,,,,,,,,,,,,,,,,,,%08x", row->frame.cts, row->frame.game_hash);
+		write_observation(file, NULL);
 	} else if (row->type == PACKET) {
 		const struct trace_packet *p = &row->packet;
 		fprintf(file, "packet,%" PRIu64 ",,,,,,,,,,,,%u,%zu,%" PRId64 ",%" PRId64
-			      ",%d,%d,%zu,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",\n",
+			      ",%d,%d,%zu,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",",
 			p->cts, p->recording, p->track, p->pts, p->dts, p->num, p->den, p->size,
 			p->keyframe, p->fer, p->ferc, p->pir);
+		write_observation(file, NULL);
 	} else {
 		const struct trace_frame *f = &row->frame;
 		fprintf(file, "%s,%" PRIu64 ",%u,%u,%u,%u,%" PRIu64 ",%u,%u,",
@@ -183,7 +212,8 @@ static void write_row(FILE *file, const struct trace_row *row)
 			fprintf(file, "%u,%u,%08x,%08x", f->game_motion, f->program_motion, f->game_hash, f->program_hash);
 		else
 			fputs(",,,", file);
-		fputs(",,,,,,,,,,,,\n", file);
+		fputs(",,,,,,,,,,,,", file);
+		write_observation(file, &f->read);
 	}
 }
 
@@ -224,7 +254,9 @@ void pacing_trace_start(void)
 	if (file) {
 		fputs("kind,cts_ns,source,frame,seq,early_seq,present_ns,clock_holds,read_timeouts,"
 		      "game_motion,program_motion,game_hash,program_hash,recording,track,pts,dts,"
-		      "tb_num,tb_den,bytes,keyframe,fer_ns,ferc_ns,pir_ns,raw_y_hash\n", file);
+		      "tb_num,tb_den,bytes,keyframe,fer_ns,ferc_ns,pir_ns,raw_y_hash,"
+		      "hook_ns,publish_ns,early_ns,early_result,retry_ns,retry_seq,final_poll_ns,final_seq,"
+		      "retry_result,acquired_ns,write_timeouts\n", file);
 		stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 		if (stop_event)
 			writer = CreateThread(NULL, 0, write_trace, file, 0, NULL);

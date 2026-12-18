@@ -24,6 +24,12 @@ static LONG InterlockedCompareExchange(LONG *p, LONG val, LONG expected)
 {
 	return *p == expected ? InterlockedExchange(p, val) : *p;
 }
+static unsigned marks;
+static void paced_mark_publish(struct paced_shtex *ring, uint32_t seq)
+{
+	assert(ring->busy[seq % PACING_SLOTS] && (uint32_t)ring->latest != seq);
+	marks++;
+}
 #include "../../plugins/win-capture/graphics-hook/vulkan-pacing.h"
 
 static unsigned complete;
@@ -49,13 +55,13 @@ int main(void)
 	assert(!vk_pacing_reserve(&p, &slot));
 	complete = 0xC;
 	vk_pacing_poll(&p, 1, status);
-	assert(!ring.latest && !ring.ready);
+	assert(!ring.latest && !ring.ready && !marks);
 	complete |= 1;
 	vk_pacing_poll(&p, 1, status);
 	assert(ring.latest == 1 && !ring.ready && !vk_pacing_in_flight(&p, 1));
 	complete |= 2;
 	vk_pacing_poll(&p, 1, status);
-	assert(ring.latest == 4 && ring.ready && !vk_pacing_in_flight(&p, 4));
+	assert(marks == 4 && ring.latest == 4 && ring.ready && !vk_pacing_in_flight(&p, 4));
 	ring.busy[1] = 1;
 	assert(!vk_pacing_reserve(&p, &slot) && p.submitted == 4);
 	ring.busy[1] = 0;

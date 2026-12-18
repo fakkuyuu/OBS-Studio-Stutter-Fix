@@ -16,6 +16,7 @@
 #include "compat-helpers.h"
 #include "graphics-hook-info.h"
 #include "graphics-hook-ver.h"
+#include "pacing-trace.h"
 #include "cursor-capture.h"
 #include "app-helpers.h"
 #include "audio-helpers.h"
@@ -167,6 +168,8 @@ struct game_capture {
 	ipc_pipe_server_t pipe;
 	gs_texture_t *paced_inputs[PACING_SLOTS];
 	struct pacing_cursor pacing;
+	struct pacing_observation observation;
+	bool trace_reads;
 	struct pixel_probe *probe;
 	uint32_t map_bytes;
 	gs_texture_t *texture;
@@ -357,6 +360,8 @@ static void release_pacing(struct game_capture *gc)
 		gc->probe = NULL;
 	}
 	memset(&gc->pacing, 0, sizeof(gc->pacing));
+	gc->observation = (struct pacing_observation){0};
+	gc->trace_reads = false;
 	for (size_t i = 0; i < PACING_SLOTS; ++i) {
 		gs_texture_destroy(gc->paced_inputs[i]);
 		gc->paced_inputs[i] = NULL;
@@ -865,6 +870,8 @@ static inline bool init_hook_info(struct game_capture *gc)
 	gc->global_hook_info->reserved[1] =
 		gc->config.frame_pacing && !gc->config.limit_framerate ? PACING_MAGIC : 0;
 	gc->global_hook_info->reserved[2] = gc->config.game_time ? PACING_TIME_MAGIC : 0;
+	gc->global_hook_info->reserved[3] =
+		gc->config.frame_pacing && gc->config.pixel_probe ? PACING_TRACE_MAGIC : 0;
 	reset_frame_interval(gc);
 
 	obs_enter_graphics();
@@ -1677,7 +1684,8 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 static bool init_pacing(struct game_capture *gc)
 {
 	struct paced_shtex *ring = gc->data;
-	const bool timed = gc->map_bytes == sizeof(struct timed_shtex) && ring->magic == PACING_TIME_MAGIC;
+	const bool traced = gc->map_bytes == sizeof(struct traced_shtex) && ring->magic == PACING_TRACE_MAGIC;
+	const bool timed = traced || (gc->map_bytes == sizeof(struct timed_shtex) && ring->magic == PACING_TIME_MAGIC);
 	if (!timed && (gc->map_bytes != sizeof(*ring) || ring->magic != PACING_MAGIC))
 		return false;
 
@@ -1709,6 +1717,11 @@ static bool init_pacing(struct game_capture *gc)
 	if (gc->config.pixel_probe && gs_get_device_type() == GS_DEVICE_DIRECT3D_11)
 		gc->probe = bzalloc(sizeof(*gc->probe));
 	gc->pacing.timed = timed && gc->config.game_time;
+	gc->trace_reads = traced && gc->probe;
+	if (gc->trace_reads)
+		info("R5.15 trace: hook publication and OBS capture reads enabled");
+	else if (gc->probe)
+		warn("R5.15 trace: missing hook timestamps. Restart the game to load the updated hook.");
 	InterlockedExchange(&ring->enabled, 1);
 	if (gc->config.game_time && !timed)
 		warn("R5 timestamps unavailable, using R4.9. Restart the game to load the updated hook.");

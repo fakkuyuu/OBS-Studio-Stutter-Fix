@@ -209,11 +209,22 @@ static inline bool paced_capture_ready(struct paced_shtex *ring, struct pacing_g
 /* Called with the slot locked, after a successful copy submission. */
 static inline void paced_stamp(struct paced_shtex *ring, uint32_t sequence, uint64_t ns)
 {
-	if (ring->magic == PACING_TIME_MAGIC) {
+	if (ring->magic == PACING_TIME_MAGIC || ring->magic == PACING_TRACE_MAGIC) {
 		struct timed_shtex *timed = (struct timed_shtex *)ring;
 		struct pacing_stamp *stamp = &timed->stamp[sequence % PACING_SLOTS];
 		stamp->ns = ns;
 		stamp->sequence = sequence;
+	}
+}
+
+/* Last CPU timestamp before announcing latest and unlocking the slot.
+ * DXGI has submitted the copy (and released the key on D3D11). Vulkan
+ * has observed the fence. This is not a GPU completion or scanout time. */
+static inline void paced_mark_publish(struct paced_shtex *ring, uint32_t seq)
+{
+	if (ring->magic == PACING_TRACE_MAGIC) {
+		struct traced_shtex *trace = (struct traced_shtex *)ring;
+		trace->publish_ns[seq % PACING_SLOTS] = os_gettime_ns();
 	}
 }
 

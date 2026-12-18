@@ -20,6 +20,7 @@ static inline void vk_pacing_poll(struct vk_pacing *p, VkDevice device, PFN_vkGe
 			break;
 		p->pending[slot] = VK_NULL_HANDLE;
 		p->published = next;
+		paced_mark_publish(p->ring, next);
 		InterlockedExchange(&p->ring->latest, (LONG)next);
 		InterlockedExchange(&p->ring->busy[slot], 0);
 		if (next == 2)

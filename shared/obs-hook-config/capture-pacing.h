@@ -7,6 +7,7 @@
 #define PACING_SLOTS 4
 #define PACING_MAGIC 0x50414332u
 #define PACING_TIME_MAGIC 0x50414335u
+#define PACING_TRACE_MAGIC 0x50415431u
 
 struct pacing_stamp {
 	uint64_t ns;

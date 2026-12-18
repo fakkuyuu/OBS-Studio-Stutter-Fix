@@ -62,7 +62,7 @@ static inline bool pick_game_frame(struct timed_shtex *timed, const struct pacin
 
 /* The producer may wrap or publish between choosing a slot and claiming
  * it. Verify its age under the slot lock before reading shared pixels. */
-static bool try_paced_copy(struct game_capture *gc, uint32_t latest)
+static enum pacing_result try_paced_copy(struct game_capture *gc, uint32_t latest)
 {
 	struct paced_shtex *ring = gc->data;
 	struct pacing_cursor *p = &gc->pacing;
@@ -76,22 +76,27 @@ static bool try_paced_copy(struct game_capture *gc, uint32_t latest)
 				 * for the next output tick instead of spinning for more. */
 				p->clock_holds++;
 				pacing_record(p, p->early, p->shown);
-				return true;
+				return PACE_CLOCK_HOLD;
 			}
-			return false;
+			return p->started && p->shown == latest ? PACE_NO_NEW : PACE_NO_PICK;
 		}
 		next = pick.seq;
 	} else {
 		next = pacing_next(p, latest);
 	}
 	if (p->started && next == p->shown)
-		return false;
+		return PACE_NO_NEW;
 	const uint32_t slot = next % PACING_SLOTS;
 	if (InterlockedCompareExchange(&ring->busy[slot], 1, 0))
-		return false;
+		return PACE_BUSY;
 
 	const uint32_t now = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
-	bool valid = now - next < PACING_SLOTS && !InterlockedCompareExchange(&ring->sync_failed, 0, 0);
+	bool valid = now - next < PACING_SLOTS;
+	enum pacing_result failure = PACE_STALE;
+	if (valid && InterlockedCompareExchange(&ring->sync_failed, 0, 0)) {
+		valid = false;
+		failure = PACE_SYNC_ERROR;
+	}
 	if (valid && p->timed) {
 		const struct pacing_stamp *stamp = &((struct timed_shtex *)ring)->stamp[slot];
 		valid = stamp->sequence == next && stamp->ns == pick.ns;
@@ -99,19 +104,37 @@ static bool try_paced_copy(struct game_capture *gc, uint32_t latest)
 	const bool keyed = ring->handles[0] != 0;
 	if (valid && keyed) {
 		const int result = gs_texture_acquire_sync(gc->paced_inputs[slot], pacing_key(next), 0);
-		if (result == ETIMEDOUT)
+		if (result == ETIMEDOUT) {
 			p->read_timeouts++;
-		else if (result)
+			failure = PACE_TIMEOUT;
+		} else if (result) {
 			InterlockedExchange(&ring->sync_failed, 1);
+			failure = PACE_SYNC_ERROR;
+		}
 		valid = result == 0;
 	}
 	if (valid) {
+		if (gc->trace_reads) {
+			struct pacing_observation *obs = &gc->observation;
+			const struct traced_shtex *trace = (const struct traced_shtex *)ring;
+			const struct pacing_stamp *stamp = &trace->timed.stamp[slot];
+			obs->acquired_ns = os_gettime_ns();
+			if (stamp->sequence == next) {
+				obs->hook_ns = stamp->ns;
+				obs->publish_ns = trace->publish_ns[slot];
+			}
+		}
 		gs_copy_texture(gc->texture, gc->paced_inputs[slot]);
 		gs_flush();
 		/* Return the same key. The producer alone advances the generation. */
 		if (keyed && gs_texture_release_sync(gc->paced_inputs[slot], pacing_key(next))) {
 			InterlockedExchange(&ring->sync_failed, 1);
 			valid = false;
+			failure = PACE_SYNC_ERROR;
+			if (gc->trace_reads) {
+				gc->observation.hook_ns = 0;
+				gc->observation.publish_ns = 0;
+			}
 		}
 	}
 	InterlockedExchange(&ring->busy[slot], 0);
@@ -123,7 +146,7 @@ static bool try_paced_copy(struct game_capture *gc, uint32_t latest)
 	}
 	if (valid)
 		pacing_record(p, p->early, next);
-	return valid;
+	return valid ? PACE_COPY : failure;
 }
 
 static void copy_paced_texture(struct game_capture *gc)
@@ -142,7 +165,18 @@ static void copy_paced_texture(struct game_capture *gc)
 		log_pacing(gc);
 
 	p->early = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
-	if (!try_paced_copy(gc, p->early) && p->started)
+	if (gc->trace_reads) {
+		gc->observation = (struct pacing_observation){
+			.early_ns = os_gettime_ns(),
+			.final_latest = p->early,
+			.write_timeouts = (uint32_t)ring->write_timeouts,
+		};
+		gc->observation.final_poll_ns = gc->observation.early_ns;
+	}
+	const enum pacing_result result = try_paced_copy(gc, p->early);
+	if (gc->trace_reads)
+		gc->observation.early_result = result;
+	if (result != PACE_COPY && result != PACE_CLOCK_HOLD && p->started)
 		p->pending_retry = true;
 }
 
@@ -159,6 +193,10 @@ static void retry_paced_texture(struct game_capture *gc)
 		return;
 
 	uint32_t latest = (uint32_t)InterlockedCompareExchange(&ring->latest, 0, 0);
+	if (gc->trace_reads) {
+		gc->observation.retry_ns = os_gettime_ns();
+		gc->observation.retry_latest = latest;
+	}
 	if (latest == p->shown && p->started) {
 		const uint64_t tick = obs_get_video_frame_time();
 		const uint64_t deadline =
@@ -175,7 +213,16 @@ static void retry_paced_texture(struct game_capture *gc)
 		}
 	}
 	const uint32_t before = p->shown;
-	if (!try_paced_copy(gc, latest))
+	/* Keep clock reads outside the existing bounded polling loop. */
+	if (gc->trace_reads) {
+		gc->observation.final_poll_ns = os_gettime_ns();
+		gc->observation.final_latest = latest;
+		gc->observation.write_timeouts = (uint32_t)ring->write_timeouts;
+	}
+	const enum pacing_result result = try_paced_copy(gc, latest);
+	if (gc->trace_reads)
+		gc->observation.retry_result = result;
+	if (result != PACE_COPY && result != PACE_CLOCK_HOLD)
 		pacing_record(p, p->early, p->shown);
 	else if (p->shown != before)
 		p->rescued++;
