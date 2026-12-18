@@ -1,0 +1,86 @@
+name: Build FrameCheck with FFmpeg
+on:
+  push:
+    branches: [tools/framecheck]
+    paths:
+      - 'tools/framecheck/**'
+      - '.github/workflows/framecheck.yml'
+concurrency:
+  group: framecheck-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  ffmpeg:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: FFmpeg/FFmpeg
+          ref: b591b1fc0f69af869a2462963b96ef8aeeb456b6
+          path: tools/framecheck/upstream
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 nasm xz-utils make
+          cd tools/framecheck
+          bash build-ffmpeg.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: decoder
+          path: tools/framecheck/decoder/
+          if-no-files-found: error
+  package:
+    needs: ffmpeg
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: decoder
+          path: tools/framecheck/decoder
+      - run: ./package.ps1
+        working-directory: tools/framecheck
+        shell: pwsh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: FrameCheck-tested-bundle
+          path: tools/framecheck/dist/
+          if-no-files-found: error
+  publish:
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.ref == 'refs/heads/tools/framecheck'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: FrameCheck-tested-bundle
+          path: dist
+      - name: Publish tested ZIP as a separate prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check *.sha256
+          tag=framecheck-v2.1
+          cat > notes.md <<'END'
+          - Added English and Japanese controls, a copyable summary, and two test clips.
+          - Bundled FFmpeg 8.1.4 so no separate installation is needed.
+
+          Extract the Windows x64 ZIP, run **FrameCheck.exe**, and drop in a recording to find repeated or near-identical frames. Review flagged moments in your player.
+          END
+          gh release create "$tag" *.zip *.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "FrameCheck 2.1 for Windows x64" \
+            --notes-file notes.md --prerelease --latest=false
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets,isDraft,isPrerelease
+          mkdir verify
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p '*.zip' -D verify
+          (cd verify && sha256sum --check ../*.sha256)
