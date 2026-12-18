@@ -103,19 +103,106 @@ jobs:
             --prerelease --latest=false --notes-file notes.md
           gh release download pacing-r5.14 -R "$GITHUB_REPOSITORY" -p '*.zip' -D verify
           (cd verify && sha256sum --check ../*.sha256)
-  release-title:
-    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.event.before == '6296c051a8e97b19c2eb2d697d1cfc6d05fd6c41' && startsWith(github.event.head_commit.message, 'Docs:')
+  recording-settings:
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.event.before == '610550cb769f66209bf3fd38cf0be38aaf826f7f' && startsWith(github.event.head_commit.message, 'Docs:')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Update the R5.14 release title only
+      - name: Detail the recording settings in the R5.14 release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/releases/487269265"
           gh api "$api" > before.json
-          jq -e '.tag_name == "pacing-r5.14" and .name == "Pacing R5.14 for OBS Studio 33.0.3 | Windows x64 Portable"' before.json
-          gh api --method PATCH "$api" -f name='OBS Studio Stutter Fix 33.0.3 R5.14' > after.json
-          jq -e --slurpfile old before.json 'def preserved: [.body,.html_url,.tag_name,.prerelease,.draft,([.assets[].id]|sort)]; .name == "OBS Studio Stutter Fix 33.0.3 R5.14" and (preserved == ($old[0]|preserved))' after.json
+          cat > expected.md <<'EXPECTED'
+          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+
+          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
+          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
+          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
+
+          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
+
+          ### Test setup
+
+          I recorded **Gradius V** in **PCSX2** using OBS Game Capture with Direct3D 11. Both runs used sequential buffering (R4.9 mode) with game presentation timestamps off.
+
+          - Windows 10 22H2 (64-bit), Intel Core i7-10700K, 32 GB RAM
+          - AMD Radeon RX 470 (8 GB) and Intel UHD Graphics 630
+
+          Both recordings used **1920×1080 at 60 fps**, H.264 High, CBR at 6,000 kbps, a 2-second keyframe interval and 0 B-frames.
+
+          | Encoder | Build tested | Encoder settings |
+          | --- | --- | --- |
+          | Intel Quick Sync H.264 (UHD 630) | R5.14 | TU4, normal latency, 3-second CBR buffer (2,250 KB), ExtBRC off, warm-up on |
+          | AMD HW H.264 (AMF, RX 470) | R5.11 | Balanced selected, Speed reported by OBS during recording, pre-analysis off |
+
+          These were separate test runs on one PC.
+
+          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
+          EXPECTED
+          cat > settings.md <<'SETTINGS'
+          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+
+          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
+          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
+          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
+
+          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
+
+          ### Test setup
+
+          I recorded **Gradius V** in **PCSX2** using OBS Game Capture with Direct3D 11. Both runs used sequential buffering (R4.9 mode) with game presentation timestamps off.
+
+          - Windows 10 22H2 (64-bit), Intel Core i7-10700K, 32 GB RAM
+          - AMD Radeon RX 470 (8 GB) and Intel UHD Graphics 630
+
+          ### Recording settings
+
+          | Setting | Intel Quick Sync H.264 | AMD HW H.264 (AMF) |
+          | --- | --- | --- |
+          | Pacing build tested | R5.14 | R5.11 |
+          | Encoder GPU | Intel UHD Graphics 630 | Radeon RX 470 |
+          | Capture | Game Capture, Direct3D 11 | Game Capture, Direct3D 11 |
+          | Buffer game frames | On, 4 shared textures | On, 4 shared textures |
+          | Use game presentation timestamps | Off (R4.9 sequential) | Off (R4.9 sequential) |
+          | Canvas resolution | 1920 × 1080 | 1920 × 1080 |
+          | Encoded resolution | 1920 × 1080, no rescaling | 1920 × 1080, no rescaling |
+          | Frame rate | 60 fps (60/1), progressive | 60 fps (60/1), progressive |
+          | Video codec | H.264 (AVC) | H.264 (AVC) |
+          | Rate control | CBR | CBR |
+          | Target bitrate | 6,000 kbps | 6,000 kbps |
+          | Keyframe interval | 2 seconds (120 frames) | 2 seconds (120 frames) |
+          | **B-frames** | **0 (disabled)** | **0 (disabled)** |
+          | Profile | High | High |
+          | H.264 level in recording | 4.2 | 4.2 |
+          | Target usage / preset | TU4 – Balanced (Medium Quality) | Balanced selected, Speed used at runtime |
+          | Latency | Normal | — |
+          | QSV CBR buffer size | 3 seconds (2,250 KB) | — |
+          | Initial buffer fullness | 1,125 KB | — |
+          | Extended bitrate control (ExtBRC) | Default selected, off at runtime | — |
+          | Warm up QSV before starting | On | — |
+          | AMD pre-analysis | — | Off |
+          | Custom AMF/FFmpeg options | — | None |
+          | OBS video format | NV12, 8-bit 4:2:0 | NV12, 8-bit 4:2:0 |
+          | Color space and range | Rec. 709, limited | Rec. 709, limited |
+          | Recording container | Hybrid MP4 | Hybrid MP4 |
+          | Audio track | 1 | 1 |
+          | Audio encoder | FFmpeg AAC (LC) | FFmpeg AAC (LC) |
+          | Audio bitrate | 160 kbps | 160 kbps |
+          | Audio sample rate and channels | 48 kHz, stereo | 48 kHz, stereo |
+
+          A dash means the option was specific to the other encoder or the value was unavailable. Both recordings had keyframes exactly 120 frames apart.
+
+          - **Intel** — OBS used the system-memory QSV path because it ran on the Radeon GPU. The log lists a lookahead depth of 60, which does not establish that lookahead was active.
+          - **AMD** — The log lists a CQP value of 20, but the active mode was CBR. AMF rejected the `HighMotionQualityBoostEnable` request with `AMF_INVALID_ARG`.
+
+          These were separate recordings on one PC using different Pacing builds.
+
+          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
+          SETTINGS
+          jq -e --rawfile old expected.md '.tag_name == "pacing-r5.14" and .body == $old' before.json
+          jq -n --rawfile body settings.md '{body:$body}' | gh api --method PATCH "$api" --input - > after.json
+          jq -e --slurpfile old before.json --rawfile notes settings.md 'def preserved: [.name,.html_url,.tag_name,.prerelease,.draft,([.assets[].id]|sort)]; .body == $notes and (preserved == ($old[0]|preserved))' after.json
