@@ -1,5 +1,27 @@
-OBS Studio <https://obsproject.com>
-===================================
+Stutter Fix
+===========
+
+Unofficial fork of OBS Studio 33.0.3.
+
+This Windows x64 test build explores ways to reduce stutter in Game Capture.
+It adds optional frame buffering, changes Direct3D 11 preview timing, and
+provides extra Intel Quick Sync H.264 settings and local diagnostics.
+This fork is independent of the OBS Project.
+
+- `Download Stutter Fix 33.0.3 R5.14 and view the test settings <https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/pacing-r5.14>`_
+- `Browse the source used for R5.14 <https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/tree/pacing-r5.14>`_
+- `Check recordings for repeated frames with FrameCheck <https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1>`_
+
+Extract the portable ZIP into a new writable folder and run ``bin/64bit/obs64.exe``.
+In Game Capture properties, enable **Buffer game frames** and leave
+**Use game presentation timestamps** off for the first test.
+Buffering adds video delay. Local diagnostic CSV files can grow over time.
+
+Upstream project
+----------------
+
+The links and contribution guidelines below are for the original
+`OBS Studio project <https://obsproject.com>`_.
 
 .. image:: https://github.com/obsproject/obs-studio/actions/workflows/push.yaml/badge.svg?branch=master
    :alt: OBS Studio Build Status - GitHub Actions
@@ -14,7 +36,7 @@ OBS Studio <https://obsproject.com>
    :target: https://obsproject.com/discord
 
 What is OBS Studio?
--------------------
+~~~~~~~~~~~~~~~~~~~
 
 OBS Studio is software designed for capturing, compositing, encoding,
 recording, and streaming video content, efficiently.
@@ -23,7 +45,7 @@ It's distributed under the GNU General Public License v2 (or any later
 version) - see the accompanying COPYING file for more details.
 
 Quick Links
------------
+~~~~~~~~~~~
 
 - Website: https://obsproject.com
 
@@ -40,7 +62,7 @@ Quick Links
 - Bug Tracker: https://github.com/obsproject/obs-studio/issues
 
 Contributing
-------------
+~~~~~~~~~~~~
 
 - If you would like to help fund or sponsor the project, you can do so
   via `Patreon <https://www.patreon.com/obsproject>`_, `OpenCollective
@@ -74,6 +96,6 @@ Contributing
 
 
 SAST Tools
-----------
+~~~~~~~~~~
 
 `PVS-Studio <https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source>`_ - static analyzer for C, C++, C#, and Java code.
