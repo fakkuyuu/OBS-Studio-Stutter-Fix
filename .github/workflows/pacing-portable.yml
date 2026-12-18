@@ -1,0 +1,105 @@
+name: Package Pacing R5.14 Portable
+on:
+  push:
+    branches: [packaging/pacing-r5.14]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: packaging
+          sparse-checkout: |
+            .github/workflows
+            tools/pacing-portable
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: fork
+          ref: 026dac4d225bd2c9770579c1ec6c88b51882b006
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: upstream
+          repository: obsproject/obs-studio
+          ref: f2aa9ce69caa7239ef26660b5889de4f53d9880e
+          persist-credentials: false
+          submodules: recursive
+      - name: Retrieve stock OBS and the tested R5.14 patch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item packaging/tools/pacing-portable meta -Recurse
+          Copy-Item packaging/.github/workflows/pacing-portable.yml meta/
+          curl.exe -fsSL --retry 3 -o stock.zip https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64.zip
+          if ($LASTEXITCODE) { throw "OBS download failed" }
+          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -o patch.zip "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/17133666905/zip"
+          if ($LASTEXITCODE) { throw "Patch download failed" }
+      - name: Verify inputs and check the extracted portable ZIP
+        run: python -X utf8 meta/package.py
+      - name: Inspect portable startup on the Windows runner
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path 'smoke/Pacing-R5.14-Windows-x64-Portable').Path
+          $bin = Join-Path $root 'bin/64bit'
+          $proc = Start-Process -FilePath "$bin/obs64.exe" -ArgumentList '--disable-shutdown-check','--disable-updater','--verbose' -WorkingDirectory $bin -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 16
+            $log = Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.txt' | Where-Object { $_.Directory.Name -eq 'logs' } | Select-Object -First 1
+            if (!$log) {throw 'No portable OBS log'}
+            $lines = Get-Content -LiteralPath $log.FullName
+            $lines | Select-String 'Portable mode|OBS 33|R5.14|win-capture|D3D11|pacing-update|obs-qsv11|Startup complete|Failed to initialize|error:|Failed to load'
+            if ($lines -match 'Failed to load module.*(win-capture|pacing-update|libobs-d3d11)') {throw 'Failed to load a patched module'}
+            if (!($lines -match 'Startup complete|Startup finished')) {
+              if (!($lines -match 'Failed to initialize video|Failed to initialize D3D11|Failed to create device|No adapters|Failed to create D3D11|Failed to initialize graphics')) {Get-Content -LiteralPath $log.FullName -Tail 18; throw 'Inspect startup log'}
+              Write-Warning 'No D3D device on the CI runner. Only the portable log path and archive were verified.'
+            }
+          } finally {
+            if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Pacing-portable-verified
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: portable
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: Pacing-portable-verified
+          path: dist
+      - name: Publish and verify the portable prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c *.sha256
+          cat > notes.md <<'END'
+          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+
+          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
+          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
+          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
+
+          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
+
+          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
+          END
+          gh release create pacing-r5.14 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target 026dac4d225bd2c9770579c1ec6c88b51882b006 --title 'Pacing R5.14 for OBS Studio 33.0.3 | Windows x64 Portable' \
+            --prerelease --latest=false --notes-file notes.md
+          gh release download pacing-r5.14 -R "$GITHUB_REPOSITORY" -p '*.zip' -D verify
+          (cd verify && sha256sum --check ../*.sha256)
