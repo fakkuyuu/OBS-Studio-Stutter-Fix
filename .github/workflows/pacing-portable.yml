@@ -88,63 +88,7 @@ jobs:
           cd dist
           sha256sum -c *.sha256
           cat > notes.md <<'END'
-          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
-
-          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
-          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
-          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
-
-          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
-
-          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
-          END
-          gh release create pacing-r5.14 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" \
-            --target 026dac4d225bd2c9770579c1ec6c88b51882b006 --title 'OBS Studio Stutter Fix 33.0.3 R5.14' \
-            --prerelease --latest=false --notes-file notes.md
-          gh release download pacing-r5.14 -R "$GITHUB_REPOSITORY" -p '*.zip' -D verify
-          (cd verify && sha256sum --check ../*.sha256)
-  recording-settings:
-    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.event.before == '610550cb769f66209bf3fd38cf0be38aaf826f7f' && startsWith(github.event.head_commit.message, 'Docs:')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Detail the recording settings in the R5.14 release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/releases/487269265"
-          gh api "$api" > before.json
-          cat > expected.md <<'EXPECTED'
-          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
-
-          - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
-          - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
-          - Added Quick Sync H.264 warm-up, ExtBRC and CBR buffer controls.
-
-          In Game Capture properties, enable **Buffer game frames**. Leave **Use game presentation timestamps** off for the first test. Buffering adds video delay. Local diagnostic CSVs can grow over time.
-
-          ### Test setup
-
-          I recorded **Gradius V** in **PCSX2** using OBS Game Capture with Direct3D 11. Both runs used sequential buffering (R4.9 mode) with game presentation timestamps off.
-
-          - Windows 10 22H2 (64-bit), Intel Core i7-10700K, 32 GB RAM
-          - AMD Radeon RX 470 (8 GB) and Intel UHD Graphics 630
-
-          Both recordings used **1920×1080 at 60 fps**, H.264 High, CBR at 6,000 kbps, a 2-second keyframe interval and 0 B-frames.
-
-          | Encoder | Build tested | Encoder settings |
-          | --- | --- | --- |
-          | Intel Quick Sync H.264 (UHD 630) | R5.14 | TU4, normal latency, 3-second CBR buffer (2,250 KB), ExtBRC off, warm-up on |
-          | AMD HW H.264 (AMF, RX 470) | R5.11 | Balanced selected, Speed reported by OBS during recording, pre-analysis off |
-
-          These were separate test runs on one PC.
-
-          [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
-          EXPECTED
-          cat > settings.md <<'SETTINGS'
-          Unofficial portable test build based on OBS Studio 33.0.3. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
+          Unofficial fork of OBS Studio 33.0.3. This is a portable test build for Windows x64. Extract **Pacing-R5.14-Windows-x64-Portable.zip** to a new writable folder and run `bin/64bit/obs64.exe`.
 
           - Added Game Capture buffering for Direct3D 11/12 and Vulkan, plus optional game timestamps.
           - Adjusted Direct3D 11 preview timing and added local frame diagnostics.
@@ -202,7 +146,26 @@ jobs:
           These were separate recordings on one PC using different Pacing builds.
 
           [Optional recording check with FrameCheck](https://github.com/fakkuyuu/OBS-Studio-Stutter-Fix/releases/tag/framecheck-v2.1).
-          SETTINGS
-          jq -e --rawfile old expected.md '.tag_name == "pacing-r5.14" and .body == $old' before.json
-          jq -n --rawfile body settings.md '{body:$body}' | gh api --method PATCH "$api" --input - > after.json
-          jq -e --slurpfile old before.json --rawfile notes settings.md 'def preserved: [.name,.html_url,.tag_name,.prerelease,.draft,([.assets[].id]|sort)]; .body == $notes and (preserved == ($old[0]|preserved))' after.json
+          END
+          gh release create pacing-r5.14 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target 026dac4d225bd2c9770579c1ec6c88b51882b006 --title 'Stutter Fix 33.0.3 R5.14' \
+            --prerelease --latest=false --notes-file notes.md
+          gh release download pacing-r5.14 -R "$GITHUB_REPOSITORY" -p '*.zip' -D verify
+          (cd verify && sha256sum --check ../*.sha256)
+  release-name:
+    if: github.repository == 'fakkuyuu/OBS-Studio-Stutter-Fix' && github.event.before == '50813a05dcb83a51796d50ab7e60d0c18851bcc1' && startsWith(github.event.head_commit.message, 'Docs:')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Identify the unofficial fork and preserve all release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases/487269265"
+          gh api "$api" > before.json
+          jq -e '.tag_name == "pacing-r5.14" and .name == "OBS Studio Stutter Fix 33.0.3 R5.14" and (.body | startswith("Unofficial portable test build based on OBS Studio 33.0.3. Extract"))' before.json
+          jq '{name:"Stutter Fix 33.0.3 R5.14",body:("Unofficial fork of OBS Studio 33.0.3. This is a portable test build for Windows x64. Extract" + (.body | ltrimstr("Unofficial portable test build based on OBS Studio 33.0.3. Extract")))}' before.json > patch.json
+          gh api --method PATCH "$api" --input patch.json > after.json
+          jq -e --slurpfile old before.json --slurpfile patch patch.json 'def kept: [.html_url,.tag_name,.prerelease,.draft,([.assets[]|[.id,.digest]]|sort)]; .body == $patch[0].body and .name == $patch[0].name and (kept == ($old[0]|kept))' after.json
