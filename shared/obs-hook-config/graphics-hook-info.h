@@ -107,6 +107,15 @@ struct traced_shtex {
 	uint64_t publish_ns[PACING_SLOTS];
 };
 
+/* Only negotiated when both ends support event tracing. Never write past
+ * an R5.15 mapping. The trace queue holds metadata only, not textures. */
+#include "pacing-events.h"
+
+struct event_shtex {
+	struct traced_shtex trace;
+	struct pacing_events events;
+};
+
 enum capture_type {
 	CAPTURE_TYPE_MEMORY,
 	CAPTURE_TYPE_TEXTURE,

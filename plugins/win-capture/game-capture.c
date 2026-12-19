@@ -351,9 +351,60 @@ static void log_pacing(struct game_capture *gc)
 	}
 }
 
+static const char *hook_reason(uint32_t reason)
+{
+	switch (reason) {
+	case PACING_RATE: return "rate_guard";
+	case PACING_LIMIT: return "fps_limit";
+	case PACING_BUSY_SLOT: return "slot_busy";
+	case PACING_KEY_TIMEOUT: return "key_timeout";
+	case PACING_SYNC_FAILED: return "sync_error";
+	case PACING_RESOURCE: return "resource";
+	case PACING_IN_FLIGHT: return "vk_in_flight";
+	case PACING_RESET: return "vk_reset";
+	case PACING_BEGIN: return "vk_begin";
+	case PACING_END: return "vk_end";
+	case PACING_SUBMIT: return "vk_submit";
+	case PACING_CATCHUP: return "short_after_gap";
+	default: return "unknown";
+	}
+}
+
+/* Called under the graphics lock. Never let a very fast producer keep
+ * the graphics thread here for more than one queue's worth of events. */
+static void drain_hook_events(struct game_capture *gc)
+{
+	if (!gc->trace_reads || !gc->probe || !gc->data || gc->map_bytes != sizeof(struct event_shtex))
+		return;
+	struct event_shtex *map = gc->data;
+	if (map->trace.timed.base.magic != PACING_EVENT_MAGIC)
+		return;
+	struct pacing_events *q = &map->events;
+	if (q->tail == q->head)
+		return;
+	const uint64_t tick = obs_get_video_frame_time();
+	for (unsigned i = 0; i < PACING_EVENT_COUNT; ++i) {
+		struct pacing_event event;
+		if (!pacing_event_pop(q, &event))
+			break;
+		const struct trace_hook row = {
+			.cts = tick,
+			.ns = event.ns,
+			.gap_ns = event.gap_ns,
+			.source = gc->probe->trace_id,
+			.latest = event.latest,
+			.lost = (uint32_t)q->lost,
+			.reason = hook_reason(event.reason),
+			.catchup = event.reason == PACING_CATCHUP,
+		};
+		pacing_trace_hook(&row);
+	}
+}
+
 static void release_pacing(struct game_capture *gc)
 {
 	log_pacing(gc);
+	drain_hook_events(gc);
 	if (gc->probe) {
 		probe_clear(gc->probe);
 		bfree(gc->probe);
@@ -872,6 +923,7 @@ static inline bool init_hook_info(struct game_capture *gc)
 	gc->global_hook_info->reserved[2] = gc->config.game_time ? PACING_TIME_MAGIC : 0;
 	gc->global_hook_info->reserved[3] =
 		gc->config.frame_pacing && gc->config.pixel_probe ? PACING_TRACE_MAGIC : 0;
+	gc->global_hook_info->reserved[4] = gc->global_hook_info->reserved[3] ? PACING_EVENT_MAGIC : 0;
 	reset_frame_interval(gc);
 
 	obs_enter_graphics();
@@ -1684,7 +1736,8 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 static bool init_pacing(struct game_capture *gc)
 {
 	struct paced_shtex *ring = gc->data;
-	const bool traced = gc->map_bytes == sizeof(struct traced_shtex) && ring->magic == PACING_TRACE_MAGIC;
+	const bool events = gc->map_bytes == sizeof(struct event_shtex) && ring->magic == PACING_EVENT_MAGIC;
+	const bool traced = events || (gc->map_bytes == sizeof(struct traced_shtex) && ring->magic == PACING_TRACE_MAGIC);
 	const bool timed = traced || (gc->map_bytes == sizeof(struct timed_shtex) && ring->magic == PACING_TIME_MAGIC);
 	if (!timed && (gc->map_bytes != sizeof(*ring) || ring->magic != PACING_MAGIC))
 		return false;
@@ -1718,10 +1771,10 @@ static bool init_pacing(struct game_capture *gc)
 		gc->probe = bzalloc(sizeof(*gc->probe));
 	gc->pacing.timed = timed && gc->config.game_time;
 	gc->trace_reads = traced && gc->probe;
-	if (gc->trace_reads)
-		info("R5.15 trace: hook publication and OBS capture reads enabled");
+	if (gc->trace_reads && events)
+		info("R5.16 trace: hook drops, catch-up, publication and OBS capture reads enabled");
 	else if (gc->probe)
-		warn("R5.15 trace: missing hook timestamps. Restart the game to load the updated hook.");
+		warn("R5.16 trace: hook events unavailable. Restart the game to load the updated hook.");
 	InterlockedExchange(&ring->enabled, 1);
 	if (gc->config.game_time && !timed)
 		warn("R5 timestamps unavailable, using R4.9. Restart the game to load the updated hook.");
@@ -1959,6 +2012,7 @@ static void game_capture_tick_impl(void *data, float seconds)
 			if (gc->copy_texture) {
 				obs_enter_graphics();
 				gc->copy_texture(gc);
+				drain_hook_events(gc);
 				struct paced_shtex *ring = gc->data;
 				const bool failed = gc->paced_inputs[0] && ring &&
 						    InterlockedCompareExchange(&ring->sync_failed, 0, 0);

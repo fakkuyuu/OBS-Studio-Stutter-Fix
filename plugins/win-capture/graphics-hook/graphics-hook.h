@@ -192,6 +192,18 @@ static inline bool capture_ready(void)
 	return capture_active() && frame_ready(global_hook_info->frame_interval);
 }
 
+static inline void paced_event(struct paced_shtex *ring, const struct pacing_gate *gate, enum pacing_reason reason)
+{
+	if (!ring || ring->magic != PACING_EVENT_MAGIC || !gate->present_ns)
+		return;
+	struct pacing_event event;
+	event.ns = gate->present_ns;
+	event.gap_ns = gate->gap_ns;
+	event.latest = (uint32_t)ring->latest;
+	event.reason = (uint32_t)reason;
+	pacing_event_push(&((struct event_shtex *)ring)->events, &event);
+}
+
 static inline bool paced_capture_ready(struct paced_shtex *ring, struct pacing_gate *gate)
 {
 	if (!capture_active())
@@ -201,15 +213,29 @@ static inline bool paced_capture_ready(struct paced_shtex *ring, struct pacing_g
 	/* QPC is shared with OBS. Sample at game Present, before submitting
 	 * any capture work, not at fence retirement or OBS polling time. */
 	gate->present_ns = os_gettime_ns();
-	if (global_hook_info->reserved[1] != PACING_MAGIC)
-		return capture_ready();
-	return pacing_gate_ready(gate, gate->present_ns, global_hook_info->frame_interval);
+	gate->gap_ns = gate->accepted_ns && gate->present_ns >= gate->accepted_ns
+			       ? gate->present_ns - gate->accepted_ns
+			       : 0;
+	if (global_hook_info->reserved[1] != PACING_MAGIC) {
+		const bool ready = capture_ready();
+		if (!ready)
+			paced_event(ring, gate, PACING_LIMIT);
+		else
+			gate->accepted_ns = gate->present_ns;
+		return ready;
+	}
+	const bool ready = pacing_gate_ready(gate, gate->present_ns, global_hook_info->frame_interval);
+	if (!ready)
+		paced_event(ring, gate, PACING_RATE);
+	else if (gate->recovered)
+		paced_event(ring, gate, PACING_CATCHUP);
+	return ready;
 }
 
 /* Called with the slot locked, after a successful copy submission. */
 static inline void paced_stamp(struct paced_shtex *ring, uint32_t sequence, uint64_t ns)
 {
-	if (ring->magic == PACING_TIME_MAGIC || ring->magic == PACING_TRACE_MAGIC) {
+	if (ring->magic == PACING_TIME_MAGIC || ring->magic == PACING_TRACE_MAGIC || ring->magic == PACING_EVENT_MAGIC) {
 		struct timed_shtex *timed = (struct timed_shtex *)ring;
 		struct pacing_stamp *stamp = &timed->stamp[sequence % PACING_SLOTS];
 		stamp->ns = ns;
@@ -222,7 +248,7 @@ static inline void paced_stamp(struct paced_shtex *ring, uint32_t sequence, uint
  * has observed the fence. This is not a GPU completion or scanout time. */
 static inline void paced_mark_publish(struct paced_shtex *ring, uint32_t seq)
 {
-	if (ring->magic == PACING_TRACE_MAGIC) {
+	if (ring->magic == PACING_TRACE_MAGIC || ring->magic == PACING_EVENT_MAGIC) {
 		struct traced_shtex *trace = (struct traced_shtex *)ring;
 		trace->publish_ns[seq % PACING_SLOTS] = os_gettime_ns();
 	}

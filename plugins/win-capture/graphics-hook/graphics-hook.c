@@ -550,7 +550,9 @@ bool capture_init_paced(struct shtex_data **data, HWND window, uint32_t cx, uint
 {
 	const bool timed = extra && global_hook_info->reserved[2] == PACING_TIME_MAGIC;
 	const bool trace = extra && global_hook_info->reserved[3] == PACING_TRACE_MAGIC;
-	const uint32_t size = trace ? sizeof(struct traced_shtex)
+	const bool events = trace && global_hook_info->reserved[4] == PACING_EVENT_MAGIC;
+	const uint32_t size = events ? sizeof(struct event_shtex)
+				    : trace ? sizeof(struct traced_shtex)
 				    : timed ? sizeof(struct timed_shtex)
 					    : extra ? sizeof(struct paced_shtex) : sizeof(struct shtex_data);
 	if (!init_shared_info(size, window)) {
@@ -562,7 +564,8 @@ bool capture_init_paced(struct shtex_data **data, HWND window, uint32_t cx, uint
 	if (extra) {
 		struct paced_shtex *ring = shmem_info;
 		memset(ring, 0, size);
-		ring->magic = trace ? PACING_TRACE_MAGIC : timed ? PACING_TIME_MAGIC : PACING_MAGIC;
+		ring->magic = events ? PACING_EVENT_MAGIC
+				     : trace ? PACING_TRACE_MAGIC : timed ? PACING_TIME_MAGIC : PACING_MAGIC;
 		memcpy(ring->handles, extra, sizeof(ring->handles));
 	}
 	(*data)->tex_handle = (uint32_t)handle;

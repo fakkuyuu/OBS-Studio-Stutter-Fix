@@ -321,6 +321,7 @@ void d3d11_capture(void *swap_ptr, void *backbuffer_ptr)
 
 		hr = dxgi_backbuffer->QueryInterface(__uuidof(ID3D11Resource), (void **)&backbuffer);
 		if (FAILED(hr)) {
+			paced_event(pacing.ring, &pacing.gate, PACING_RESOURCE);
 			hlog_hr("d3d11_shtex_capture: failed to get "
 				"backbuffer",
 				hr);

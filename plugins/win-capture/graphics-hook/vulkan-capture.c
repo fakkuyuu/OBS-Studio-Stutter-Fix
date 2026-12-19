@@ -1017,26 +1017,35 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
 
 	const uint32_t frame_index = queue_data->frame_index;
 	struct vk_frame_data *frame_data = &queue_data->frames[frame_index];
-	if (paced && vk_pacing_in_flight(pacing, frame_data->fence))
+	if (paced && vk_pacing_in_flight(pacing, frame_data->fence)) {
+		paced_event(pacing->ring, &pacing->gate, PACING_IN_FLIGHT);
 		return;
+	}
 	vk_shtex_clear_fence(data, frame_data);
 
 	VkDevice device = data->device;
 
 	res = funcs->ResetCommandPool(device, frame_data->cmd_pool, 0);
-	if (res != VK_SUCCESS)
+	if (res != VK_SUCCESS) {
+		if (paced)
+			paced_event(pacing->ring, &pacing->gate, PACING_RESET);
 		return;
+	}
 
 	uint32_t target = 0;
-	if (paced && !vk_pacing_reserve(pacing, &target))
+	if (paced && !vk_pacing_reserve(pacing, &target)) {
+		paced_event(pacing->ring, &pacing->gate, PACING_BUSY_SLOT);
 		return;
+	}
 	struct vk_shared_slot *slot = &swap->slots[target];
 	const VkFence fence = frame_data->fence;
 	const VkCommandBuffer cmd_buffer = frame_data->cmd_buffer;
 	res = funcs->BeginCommandBuffer(cmd_buffer, &begin_info);
 	if (res != VK_SUCCESS) {
-		if (paced)
+		if (paced) {
+			paced_event(pacing->ring, &pacing->gate, PACING_BEGIN);
 			vk_pacing_finish(pacing, target, fence, false);
+		}
 		return;
 	}
 
@@ -1150,6 +1159,8 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
 				  0, NULL, 2, mb);
 
 	res = funcs->EndCommandBuffer(cmd_buffer);
+	if (paced && res != VK_SUCCESS)
+		paced_event(pacing->ring, &pacing->gate, PACING_END);
 
 	/* ------------------------------------------------------ */
 
@@ -1164,8 +1175,11 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
 	submit_info.signalSemaphoreCount = 0;
 	submit_info.pSignalSemaphores = NULL;
 
-	if (res == VK_SUCCESS)
+	if (res == VK_SUCCESS) {
 		res = funcs->QueueSubmit(queue, 1, &submit_info, fence);
+		if (paced && res != VK_SUCCESS)
+			paced_event(pacing->ring, &pacing->gate, PACING_SUBMIT);
+	}
 
 #ifdef MORE_DEBUGGING
 	debug_res("QueueSubmit", res);

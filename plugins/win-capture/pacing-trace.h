@@ -32,6 +32,14 @@ struct trace_frame {
 	uint32_t game_hash, program_hash;
 };
 
+struct trace_hook {
+	uint64_t cts, ns, gap_ns;
+	uint32_t source, latest, lost;
+	const char *reason;
+	bool catchup;
+};
+
+void pacing_trace_hook(const struct trace_hook *event);
 void pacing_trace_start(void);
 void pacing_trace_stop(void);
 void pacing_trace_frame(const struct trace_frame *frame, bool valid);

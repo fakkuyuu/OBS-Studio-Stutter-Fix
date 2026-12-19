@@ -38,6 +38,11 @@ static LONG InterlockedCompareExchange(volatile LONG *v, LONG value, LONG expect
 {
 	return *v == expected ? InterlockedExchange(v, value) : *v;
 }
+static LONG InterlockedIncrement(volatile LONG *v)
+{
+	return InterlockedExchange(v, *v + 1) + 1;
+}
+#include "../../shared/obs-hook-config/pacing-events.h"
 static uint64_t available_key, acquired_key;
 static int sync_error;
 static int gs_texture_acquire_sync(uint32_t *tex, uint64_t key, uint32_t wait)
@@ -240,6 +245,59 @@ static void check_clock_edges(void)
 	assert(pick.seq == 10 && !t.base.busy[2]);
 }
 
+static void check_hook_events(void)
+{
+	struct pacing_events q = {0};
+	struct pacing_event e = {.ns = 4500000000000ULL, .gap_ns = 1000000, .latest = 13147, .reason = PACING_RATE};
+	struct pacing_event out = {0};
+	q.head = q.tail = -5;
+	assert(!pacing_event_pop(&q, &out));
+	for (uint32_t i = 0; i < PACING_EVENT_COUNT; i++) {
+		e.latest = 13147 + i;
+		pacing_event_push(&q, &e);
+	}
+	pacing_event_push(&q, &e);
+	assert(q.lost == 1);
+	for (uint32_t i = 0; i < PACING_EVENT_COUNT; i++) {
+		assert(pacing_event_pop(&q, &out));
+		assert(out.latest == 13147 + i && out.ns == e.ns && out.reason == PACING_RATE && out.gap_ns == 1000000);
+	}
+	q.writing = 1;
+	pacing_event_push(&q, &e);
+	assert(q.lost == 2 && !pacing_event_pop(&q, &out));
+	puts("Hook event queue: FIFO, rollover, full queue and busy producer OK");
+}
+
+static void check_recovery(void)
+{
+	const uint64_t t = 4615158594400ULL;
+	const uint64_t period = 8333333;
+	for (uint64_t us = 1; us <= 8300; us++) {
+		struct pacing_gate g = {0};
+		assert(pacing_gate_ready(&g, t, period));
+		const uint64_t late = t + 49912700;
+		assert(pacing_gate_ready(&g, late, period));
+		assert(!pacing_gate_ready(&g, late, period));
+		assert(pacing_gate_ready(&g, late + 1000 * us, period));
+		assert(g.recovered == (1000 * us < period / 2));
+		assert(!pacing_gate_ready(&g, late + 1000 * us + 100, period));
+		assert(pacing_gate_ready(&g, t + 66630000, period));
+	}
+	struct pacing_gate g = {0};
+	assert(pacing_gate_ready(&g, t, period));
+	assert(pacing_gate_ready(&g, t + 4 * period - 1, period));
+	assert(!pacing_gate_ready(&g, t + 4 * period, period));
+	assert(pacing_gate_ready(&g, t + 8 * period, period));
+	assert(pacing_gate_ready(&g, t + 8 * period + 1, period) && g.recovered);
+	assert(pacing_gate_ready(&g, t, period) && !g.catchup && !g.recovered);
+	assert(!pacing_gate_ready(&g, t + 1000000, period));
+	/* A normal-speed next Present consumes the allowance too. */
+	assert(pacing_gate_ready(&g, t + 4 * period, period));
+	assert(pacing_gate_ready(&g, t + 5 * period, period));
+	assert(!pacing_gate_ready(&g, t + 5 * period + 100, period));
+	puts("49.9127 ms gap: one fast follow-up, 8300 phases, expiry and clock reset OK");
+}
+
 static void check_gate(void)
 {
 	struct pacing_gate g = {0};
@@ -359,6 +417,8 @@ int main(void)
 	check_clock(120000, 60000, 0, 18000, 18000);
 	check_clock(30000, 60000, 0, 8999, 9001);
 	check_gate();
+	check_recovery();
+	check_hook_events();
 	struct pacing_cursor p = {0};
 	uint32_t latest = UINT32_MAX - 500;
 	for (uint32_t tick = 0; tick < 3601; ++tick) {

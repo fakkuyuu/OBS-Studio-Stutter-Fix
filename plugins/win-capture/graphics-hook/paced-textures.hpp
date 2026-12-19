@@ -74,14 +74,20 @@ struct paced_textures {
 		if (!buffered)
 			return first;
 		const uint32_t slot = (sequence + 1) % PACING_SLOTS;
-		if (InterlockedCompareExchange(&ring->sync_failed, 0, 0) ||
-		    InterlockedCompareExchange(&ring->busy[slot], 1, 0))
+		if (InterlockedCompareExchange(&ring->sync_failed, 0, 0)) {
+			paced_event(ring, &gate, PACING_SYNC_FAILED);
 			return nullptr;
+		}
+		if (InterlockedCompareExchange(&ring->busy[slot], 1, 0)) {
+			paced_event(ring, &gate, PACING_BUSY_SLOT);
+			return nullptr;
+		}
 		if (mutex[slot]) {
 			/* CPU ownership alone does not order work on two GPU contexts.
 			 * Reclaim with the last published key even if OBS skipped this frame. */
 			const HRESULT hr = mutex[slot]->AcquireSync(key[slot], 0);
 			if (hr != S_OK) {
+				paced_event(ring, &gate, hr == WAIT_TIMEOUT ? PACING_KEY_TIMEOUT : PACING_SYNC_FAILED);
 				if (hr == WAIT_TIMEOUT)
 					InterlockedIncrement(&ring->write_timeouts);
 				else
@@ -99,6 +105,7 @@ struct paced_textures {
 		const uint32_t slot = next % PACING_SLOTS;
 		if (mutex[slot]) {
 			if (mutex[slot]->ReleaseSync(pacing_key(next)) != S_OK) {
+				paced_event(ring, &gate, PACING_SYNC_FAILED);
 				InterlockedExchange(&ring->sync_failed, 1);
 				InterlockedExchange(&ring->busy[slot], 0);
 				return;

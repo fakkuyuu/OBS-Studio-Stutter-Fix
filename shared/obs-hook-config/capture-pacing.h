@@ -8,6 +8,7 @@
 #define PACING_MAGIC 0x50414332u
 #define PACING_TIME_MAGIC 0x50414335u
 #define PACING_TRACE_MAGIC 0x50415431u
+#define PACING_EVENT_MAGIC 0x50414536u
 
 struct pacing_stamp {
 	uint64_t ns;
@@ -78,25 +79,40 @@ struct pacing_gate {
 	uint64_t present_ns;
 	uint64_t last;
 	bool catchup;
+	/* last is a rate limiter's phase, not necessarily the last real arrival. */
+	uint64_t accepted_ns;
+	uint64_t gap_ns;
+	bool long_gap;
+	bool recovered;
 };
 
 static inline bool pacing_gate_ready(struct pacing_gate *g, uint64_t now, uint64_t interval)
 {
-	if (!interval || !g->last || now < g->last) {
+	g->recovered = false;
+	if (!interval || !g->last || now < g->accepted_ns) {
+		g->accepted_ns = now;
+		g->long_gap = false;
 		g->last = now;
 		g->catchup = false;
 		return true;
 	}
 	const uint64_t elapsed = now - g->last;
 	if (elapsed < interval) {
-		if (!g->catchup || elapsed < interval / 2)
+		/* After a gap of two output periods (four half-periods), admit
+		 * just the next distinct Present, even below the old half-interval
+		 * floor. Smaller gaps retain the original guard. */
+		if (!elapsed || !g->catchup || (!g->long_gap && elapsed < interval / 2))
 			return false;
+		g->recovered = elapsed < interval / 2;
+		g->long_gap = false;
 		g->last = now;
 		g->catchup = false;
 	} else {
 		g->catchup = elapsed >= 2 * interval + interval / 2;
+		g->long_gap = g->catchup && now - g->accepted_ns >= 4 * interval;
 		g->last = elapsed > 2 * interval ? now : g->last + interval;
 	}
+	g->accepted_ns = now;
 	return true;
 }
 

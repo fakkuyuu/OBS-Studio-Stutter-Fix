@@ -281,6 +281,7 @@ static inline void d3d12_copy_texture(ID3D11Resource *dst, ID3D11Resource *src)
 static inline void d3d12_shtex_capture(IDXGISwapChain *swap)
 {
 	if (!data.device11on12) {
+		paced_event(pacing.ring, &pacing.gate, PACING_RESOURCE);
 		return;
 	}
 
@@ -319,9 +320,13 @@ static inline void d3d12_shtex_capture(IDXGISwapChain *swap)
 			}
 
 			backbuffer->Release();
+		} else {
+			paced_event(pacing.ring, &pacing.gate, PACING_RESOURCE);
 		}
 
 		backbuffer12->Release();
+	} else {
+		paced_event(pacing.ring, &pacing.gate, PACING_RESOURCE);
 	}
 }
 
