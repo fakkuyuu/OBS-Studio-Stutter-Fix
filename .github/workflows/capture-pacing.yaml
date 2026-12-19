@@ -16,6 +16,10 @@ jobs:
       - name: Test pacing policy
         shell: pwsh
         run: |
+          clang -std=c17 -Wall -Wextra -Werror test/win/pacing-preroll.c -o preroll-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./preroll-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           clang -std=c17 -Wall -Wextra -Werror test/win/capture-pacing.c -o pacing-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./pacing-test.exe
@@ -101,12 +105,21 @@ jobs:
           Copy-Item $qsv.FullName "$dir/obs-qsv11.dll"
           Copy-Item plugins/obs-qsv11/data/locale/en-US.ini,plugins/obs-qsv11/data/locale/ja-JP.ini "$dir/data/locale/"
           Copy-Item bundle/plugins/pacing-update/data/build.txt bundle-qsv/plugins/pacing-update/data/qsv-build.txt
+      # Older updaters strictly accept only the 10- or 14-file bridge.
+      - name: Include the matching OBS core for the new helper
+        shell: pwsh
+        run: |
+          Copy-Item bundle-qsv -Destination bundle-core -Recurse
+          $core = Get-ChildItem build_x64 -Recurse -File -Filter obs.dll | Select-Object -First 1
+          if (!$core) { throw "Missing OBS core" }
+          Copy-Item $core.FullName 'bundle-core/bin/64bit/obs.dll'
+          Copy-Item bundle/plugins/pacing-update/data/build.txt bundle-core/plugins/pacing-update/data/core-build.txt
       - name: Test patch and build the one-time installer
         shell: pwsh
         run: |
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           $flags = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/reference:System.Web.Extensions.dll','/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/reference:System.Windows.Forms.dll')
-          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle-qsv).Path,(Join-Path $PWD 'Pacing.zip'))
+          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path bundle-core).Path,(Join-Path $PWD 'Pacing.zip'))
           ./test-update.exe Pacing.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $csc @flags /target:winexe '/resource:Pacing.zip,Pacing.zip' /out:Install-Pacing-R3.exe plugins\pacing-update\Updater.cs
@@ -120,6 +133,11 @@ jobs:
         with:
           name: Pacing-33.0.3-x64-QSV
           path: bundle-qsv/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Pacing-33.0.3-x64-Core
+          path: bundle-core/
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

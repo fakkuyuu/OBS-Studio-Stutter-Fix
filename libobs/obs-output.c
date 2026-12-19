@@ -2307,6 +2307,27 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 	pthread_mutex_unlock(&output->interleaved_mutex);
 }
 
+/* Only the standard audio/video interleaver trims audio to the first video
+ * keyframe and rebases PTS/DTS. Leave delayed, grouped and replay paths alone. */
+bool obs_output_allows_preroll(encoded_callback_t callback, void *param)
+{
+	if (callback != interleave_packets)
+		return false;
+	obs_output_t *output = param;
+	if (!output->video_encoders[0] || !output->audio_encoders[0] || reconnecting(output))
+		return false;
+	for (size_t i = 1; i < MAX_OUTPUT_VIDEO_ENCODERS; i++)
+		if (output->video_encoders[i])
+			return false;
+	const char *name = output->context.name;
+	if (!name || (strcmp(name, "adv_file_output") && strcmp(name, "simple_file_output") &&
+		      strcmp(name, "adv_stream") && strcmp(name, "simple_stream")))
+		return false;
+	const char *id = output->info.id;
+	return strcmp(id, "mp4_output") == 0 || strcmp(id, "mov_output") == 0 ||
+	       strcmp(id, "ffmpeg_muxer") == 0 || strcmp(id, "rtmp_output") == 0;
+}
+
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
 				     struct encoder_packet_time *packet_time)
 {

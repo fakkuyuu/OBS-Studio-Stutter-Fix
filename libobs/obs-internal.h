@@ -1345,10 +1345,14 @@ struct obs_weak_encoder {
 	struct obs_encoder *encoder;
 };
 
+#include "pacing-preroll.h"
+extern bool obs_output_allows_preroll(encoded_callback_t callback, void *param);
+
 struct encoder_callback {
 	bool sent_first_packet;
 	encoded_callback_t new_packet;
 	void *param;
+	struct pacing_preroll preroll;
 };
 
 struct obs_encoder_group {

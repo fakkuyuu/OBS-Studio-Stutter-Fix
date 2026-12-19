@@ -15,6 +15,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
+#include <inttypes.h>
 #include "obs.h"
 #include "obs-internal.h"
 #include "util/util_uint64.h"
@@ -459,6 +460,35 @@ static inline void free_audio_buffers(struct obs_encoder *encoder)
 	}
 }
 
+/* The ordinary 33.0.3 core has no such symbol. The portable frontend probes
+ * for it at runtime so both halves of an in-app upgrade remain bootable. */
+static volatile bool preroll_enabled;
+static volatile long preparing;
+EXPORT int obs_pacing_preroll(int setting);
+EXPORT int obs_pacing_preroll(int setting)
+{
+	if (setting >= 0)
+		os_atomic_set_bool(&preroll_enabled, setting != 0);
+	return (int)os_atomic_load_long(&preparing);
+}
+
+static void end_preroll(obs_encoder_t *encoder, struct pacing_preroll *p, const char *reason)
+{
+	if (!p->active)
+		return;
+	p->active = false;
+	video_end_preroll(encoder->media);
+	os_atomic_dec_long(&preparing);
+	blog(LOG_INFO, "[Pacing] preroll %s encoder='%s' discarded=%u startup_skips=%u", reason,
+	     encoder->context.name, p->dropped, video_preroll_skips(encoder->media));
+}
+
+static void cancel_prerolls(obs_encoder_t *encoder)
+{
+	for (size_t i = 0; i < encoder->callbacks.num; i++)
+		end_preroll(encoder, &encoder->callbacks.array[i].preroll, "cancelled");
+}
+
 void obs_encoder_destroy(obs_encoder_t *encoder)
 {
 	if (encoder) {
@@ -480,6 +510,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 
 		if (encoder->context.data)
 			encoder->info.destroy(encoder->context.data);
+		cancel_prerolls(encoder);
 		da_free(encoder->callbacks);
 		da_free(encoder->roi);
 		da_free(encoder->encoder_packet_times);
@@ -808,7 +839,7 @@ void pause_reset(struct pause_data *pause)
 
 static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
 {
-	struct encoder_callback cb = {false, new_packet, param};
+	struct encoder_callback cb = {.new_packet = new_packet, .param = param};
 	bool first = false;
 
 	if (!encoder->context.data || !encoder->media)
@@ -817,6 +848,17 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	pthread_mutex_lock(&encoder->callbacks_mutex);
 
 	first = (encoder->callbacks.num == 0);
+	if (first && encoder->info.type == OBS_ENCODER_VIDEO && !encoder->encoder_group &&
+	    os_atomic_load_bool(&preroll_enabled) && obs_output_allows_preroll(new_packet, param)) {
+		const long long interval = obs_data_get_int(encoder->context.settings, "keyint_sec");
+		if ((interval == 1 || interval == 2) && video_begin_preroll(encoder->media)) {
+			cb.preroll.active = true;
+			os_atomic_inc_long(&preparing);
+			blog(LOG_INFO, "[Pacing] preroll start encoder='%s' keyint=%lld", encoder->context.name, interval);
+		} else {
+			blog(LOG_INFO, "[Pacing] preroll bypass (keyint=%lld or video already in use)", interval);
+		}
+	}
 
 	size_t idx = get_callback_idx(encoder, new_packet, param);
 	if (idx == DARRAY_INVALID)
@@ -860,6 +902,7 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 
 	idx = get_callback_idx(encoder, new_packet, param);
 	if (idx != DARRAY_INVALID) {
+		end_preroll(encoder, &encoder->callbacks.array[idx].preroll, "cancelled");
 		da_erase(encoder->callbacks, idx);
 		last = (encoder->callbacks.num == 0);
 	}
@@ -1331,6 +1374,28 @@ static void send_first_video_packet(struct obs_encoder *encoder, struct encoder_
 	uint8_t *sei;
 	size_t size;
 
+	/* Gate only this new consumer, before SEI is prepended. No extra video
+	 * buffer. The interleaver already aligns and trims all audio tracks. */
+	if (cb->preroll.active) {
+		struct pacing_preroll *p = &cb->preroll;
+		enum pacing_start state = pacing_start_packet(p, packet->keyframe, packet->dts_usec,
+							     video_preroll_skips(encoder->media));
+		if (state == PACING_WAIT)
+			return;
+		if (state == PACING_TIMEOUT) {
+			obs_output_t *output = cb->param;
+			end_preroll(encoder, p, "timeout");
+			blog(LOG_ERROR, "[Pacing] No usable startup keyframe within 4.5s");
+			pthread_mutex_lock(&output->interleaved_mutex);
+			output->info.encoded_packet(output->context.data, NULL);
+			pthread_mutex_unlock(&output->interleaved_mutex);
+			return;
+		}
+		end_preroll(encoder, p, "ready");
+		blog(LOG_INFO, "[Pacing] preroll first keyframe pts=%" PRId64 " trim_us=%" PRId64,
+		     packet->pts, packet->dts_usec - p->first_us);
+	}
+
 	/* always wait for first keyframe */
 	if (!packet->keyframe)
 		return;
@@ -1384,6 +1449,7 @@ void full_stop(struct obs_encoder *encoder)
 		pthread_mutex_unlock(&encoder->outputs_mutex);
 
 		pthread_mutex_lock(&encoder->callbacks_mutex);
+		cancel_prerolls(encoder);
 		da_free(encoder->callbacks);
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
 

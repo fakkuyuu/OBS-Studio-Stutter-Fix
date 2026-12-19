@@ -322,6 +322,10 @@ EXPORT uint32_t video_output_get_width(const video_t *video);
 EXPORT uint32_t video_output_get_height(const video_t *video);
 EXPORT double video_output_get_frame_rate(const video_t *video);
 
+extern bool video_begin_preroll(video_t *video);
+extern uint32_t video_preroll_skips(video_t *video);
+extern void video_end_preroll(video_t *video);
+
 EXPORT uint32_t video_output_get_skipped_frames(const video_t *video);
 EXPORT uint32_t video_output_get_total_frames(const video_t *video);
 

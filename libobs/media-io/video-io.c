@@ -77,6 +77,8 @@ struct video_output {
 	os_sem_t *update_semaphore;
 	uint64_t frame_time;
 	volatile long skipped_frames;
+	volatile long preroll_skips;
+	volatile long preroll;
 	volatile long total_frames;
 
 	pthread_mutex_t input_mutex;
@@ -94,6 +96,16 @@ struct video_output {
 };
 
 /* ------------------------------------------------------------------------- */
+
+/* Only an exclusive cold start has a separate preparation interval. Keep
+ * reporting ordinary skips as soon as a second consumer joins. */
+static inline void count_skipped_frame(video_t *video)
+{
+	if (os_atomic_load_long(&video->preroll))
+		os_atomic_inc_long(&video->preroll_skips);
+	else
+		os_atomic_inc_long(&video->skipped_frames);
+}
 
 static inline bool scale_video_output(struct video_input *input, struct video_data *data)
 {
@@ -177,7 +189,7 @@ static inline bool video_output_cur_frame(struct video_output *video)
 			video->last_added = video->first_added;
 	} else if (skipped) {
 		--frame_info->skipped;
-		os_atomic_inc_long(&video->skipped_frames);
+		count_skipped_frame(video);
 	}
 
 	pthread_mutex_unlock(&video->data_mutex);
@@ -389,6 +401,27 @@ static video_t *get_root(video_t *video)
 	return video;
 }
 
+bool video_begin_preroll(video_t *video)
+{
+	video = get_root(video);
+	long idle = 0;
+	if (os_atomic_load_bool(&video->raw_active) || os_atomic_load_long(&video->gpu_refs) ||
+	    !os_atomic_compare_exchange_long(&video->preroll, &idle, 1))
+		return false;
+	os_atomic_set_long(&video->preroll_skips, 0);
+	return true;
+}
+
+uint32_t video_preroll_skips(video_t *video)
+{
+	return (uint32_t)os_atomic_load_long(&get_root(video)->preroll_skips);
+}
+
+void video_end_preroll(video_t *video)
+{
+	os_atomic_set_long(&get_root(video)->preroll, 0);
+}
+
 bool video_output_connect(video_t *video, const struct video_scale_info *conversion,
 			  void (*callback)(void *param, struct video_data *frame), void *param)
 {
@@ -439,6 +472,8 @@ bool video_output_connect2(video_t *video, const struct video_scale_info *conver
 				}
 				os_atomic_set_bool(&video->raw_active, true);
 			}
+			if (video->inputs.num || os_atomic_load_long(&video->gpu_refs))
+				video_end_preroll(video);
 			da_push_back(video->inputs, &input);
 		}
 	}
@@ -635,6 +670,8 @@ void video_output_inc_texture_encoders(video_t *video)
 
 	if (os_atomic_inc_long(&video->gpu_refs) == 1 && !os_atomic_load_bool(&video->raw_active)) {
 		reset_frames(video);
+	} else {
+		video_end_preroll(video);
 	}
 }
 
@@ -654,7 +691,7 @@ void video_output_inc_texture_frames(video_t *video)
 
 void video_output_inc_texture_skipped_frames(video_t *video)
 {
-	os_atomic_inc_long(&get_root(video)->skipped_frames);
+	count_skipped_frame(get_root(video));
 }
 
 video_t *video_output_create_with_frame_rate_divisor(video_t *video, uint32_t divisor)

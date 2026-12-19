@@ -19,6 +19,8 @@
 #include <QPointer>
 #include <QProcess>
 #include <QTimer>
+#include <QStatusBar>
+#include <cstring>
 #include <QUuid>
 #include <QLocale>
 
@@ -31,6 +33,9 @@ QPointer<QObject> lifetime;
 QPointer<QAction> checkAction, undoAction, autoAction;
 bool busy = false;
 int current = 0;
+using PrerollControl = int (*)(int);
+PrerollControl preroll = nullptr;
+QPointer<QTimer> preparingTimer;
 const QString title = QStringLiteral("Pacing Update");
 
 QString trP(const char *ja, const char *en)
@@ -150,8 +155,8 @@ void query(bool manual, int download = 0)
 			finishUpdate("apply", info.value("digest").toString());
 			return;
 		}
-		const bool addQsv = build == current && info.value("addQsv").toBool();
-		if (build < current || (build == current && !addQsv)) {
+		const bool addCore = build == current && info.value("addCore").toBool();
+		if (build < current || (build == current && !addCore)) {
 			available();
 			if (manual)
 				tell(trP("更新はありません。現在の実験版は R5.%1 です。", "No updates available. Current build: R5.%1.").arg(current));
@@ -161,9 +166,9 @@ void query(bool manual, int download = 0)
 			available();
 			return;
 		}
-		const QString question = addQsv
-			? trP("更新の続きです。QSV プラグインを取得し、GitHub の SHA-256 と照合して OBS を再起動しますか？",
-			      "Complete this update by downloading the QSV plugin, verifying its GitHub SHA-256 and restarting OBS?")
+		const QString question = addCore
+			? trP("更新の続き（2/2）です。OBS コアと QSV を取得し、GitHub の SHA-256 と照合して再起動しますか？\n録画・配信の冒頭約1～2秒をカットします。ツールから解除できます。",
+			      "Finish the update (2/2)? Download OBS core and QSV, verify GitHub SHA-256 and restart.\nThe first 1–2 seconds of recording or streaming will be trimmed. Disable under Tools.")
 			: trP("実験版 R5.%1 → R5.%2\n%3\n\nnightly.link 経由で差分を取得し、GitHub の SHA-256 と照合します。OBS を再起動して更新しますか？",
 			"Pacing R5.%1 → R5.%2\n%3\n\nDownload the patch via nightly.link, verify its GitHub SHA-256 and restart OBS?").arg(current).arg(build).arg(info.value("note").toString().left(300));
 		if (!active() && confirm(question)) {
@@ -250,8 +255,49 @@ void launchVulkan()
 	blog(LOG_INFO, "[Pacing] Launched PCSX2 with portable Vulkan layer requested");
 }
 
+void setupPreroll()
+{
+	const auto symbol = GetProcAddress(GetModuleHandleW(L"obs.dll"), "obs_pacing_preroll");
+	static_assert(sizeof(preroll) == sizeof(symbol));
+	std::memcpy(&preroll, &symbol, sizeof(preroll));
+	if (!preroll) {
+		blog(LOG_INFO, "[Pacing] OBS core update pending");
+		return;
+	}
+	const auto label = trP("録画・配信開始時の準備（冒頭約1～2秒をカット）",
+			       "Warm up encoder on start (trim first 1–2 seconds)");
+	auto *action = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(label.toUtf8().constData()));
+	if (!action)
+		return;
+	auto *cfg = obs_frontend_get_app_config();
+	bool enabled = !cfg || !config_has_user_value(cfg, "Pacing", "Preroll") || config_get_bool(cfg, "Pacing", "Preroll");
+	action->setCheckable(true);
+	action->setChecked(enabled);
+	preroll(enabled ? 1 : 0);
+	blog(LOG_INFO, "[Pacing] encoder preroll %s", enabled ? "enabled" : "disabled");
+	QObject::connect(action, &QAction::toggled, lifetime.data(), [](bool on) {
+		preroll(on ? 1 : 0);
+		if (auto *config = obs_frontend_get_app_config())
+			config_set_bool(config, "Pacing", "Preroll", on);
+	});
+
+	// Only poll while the encoder is actually warming up.
+	preparingTimer = new QTimer(lifetime.data());
+	QObject::connect(preparingTimer.data(), &QTimer::timeout, lifetime.data(), [] {
+		if (!window || !preroll(-1)) {
+			preparingTimer->stop();
+			return;
+		}
+		window->statusBar()->showMessage(trP("エンコーダー準備中（冒頭をカットしています）",
+						      "Preparing encoder (discarding startup frames)"), 250);
+	});
+}
+
 void eventCallback(enum obs_frontend_event event, void *)
 {
+	if ((event == OBS_FRONTEND_EVENT_RECORDING_STARTED || event == OBS_FRONTEND_EVENT_STREAMING_STARTED) &&
+	    preparingTimer && preroll(-1))
+		preparingTimer->start(100);
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
 		delete lifetime.data();
 		return;
@@ -268,12 +314,15 @@ void eventCallback(enum obs_frontend_event event, void *)
 		return;
 	}
 	lifetime = new QObject(window);
+	setupPreroll();
 	const auto launchLabel = trP("PCSX2 を起動（Vulkan 実験版）…", "Launch PCSX2 (Vulkan Pacing)…");
 	auto *launch = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(launchLabel.toUtf8().constData()));
 	if (launch)
 		QObject::connect(launch, &QAction::triggered, lifetime.data(), launchVulkan);
 	upstream->setVisible(false);
 	checkAction = new QAction(trP("更新を確認（実験版 R5.%1）", "Check for Updates (Pacing R5.%1)").arg(current), lifetime);
+	if (!preroll)
+		checkAction->setText(trP("R5.%1 の更新を完了（2/2）…", "Finish R5.%1 Update (2/2)…").arg(current));
 	undoAction = new QAction(trP("実験版を前の状態に戻す…", "Restore Previous Pacing Build…"), lifetime);
 	menu->insertAction(upstream, checkAction);
 	menu->insertAction(upstream, undoAction);
@@ -298,8 +347,12 @@ void eventCallback(enum obs_frontend_event event, void *)
 		if (config)
 			config_set_bool(config, "Pacing", "AutoCheck", enabled);
 	});
+	if (!preroll) {
+		window->statusBar()->showMessage(trP("更新は途中です。ヘルプから更新を完了してください。",
+						      "Finish the pending core update under Help."), 15000);
+	}
 	if (autoAction->isChecked())
-		QTimer::singleShot(8000, lifetime.data(), [] { query(false); });
+		QTimer::singleShot(preroll ? 8000 : 2000, lifetime.data(), [] { query(false); });
 }
 } // namespace
 
