@@ -528,6 +528,42 @@ function(set_obs_core_modules)
   endif()
 
   get_property(OBS_MODULES_ENABLED GLOBAL PROPERTY OBS_MODULES_ENABLED)
+  # The x64 portable helper replaces obs.dll in a pinned OBS 33.0.3 host.
+  # The Windows loader stops at the first missing core module. Our partial
+  # build enables extra targets and skips the browser, so use the host DLL's
+  # exact ordered table, including the browser already shipped by the host.
+  if(OS_WINDOWS AND ENABLE_PACING_UPDATE AND CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
+    set(
+      OBS_MODULES_ENABLED
+      aja
+      aja-output-ui
+      coreaudio-encoder
+      decklink
+      decklink-captions
+      decklink-output-ui
+      frontend-tools
+      image-source
+      nv-filters
+      obs-browser
+      obs-ffmpeg
+      obs-filters
+      obs-nvenc
+      obs-outputs
+      obs-qsv11
+      obs-text
+      obs-transitions
+      obs-vst
+      obs-webrtc
+      obs-websocket
+      obs-x264
+      rtmp-services
+      text-freetype2
+      vlc-video
+      win-capture
+      win-dshow
+      win-wasapi
+    )
+  endif()
   get_target_property(libobs_source_directory libobs SOURCE_DIR)
   get_target_property(libobs_binary_directory libobs BINARY_DIR)
 
